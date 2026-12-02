@@ -9,6 +9,50 @@ A practical static analyzer that uses structured doc-comments to enforce Rust-li
 - **@borrows**: Tracks shared vs mutable borrows and lifetimes
 - **@unsafe**: Whitelists low-level operations with audit reasons
 
+## Quick Start
+
+### As a standalone binary (CLI)
+```bash
+zig build-exe src/main.zig -O ReleaseSafe -o zmc
+./zmc src/sample.zig
+```
+
+### As a build.zig dependency
+```zig
+const std = @import("std");
+
+pub const Build = struct {
+    pub fn init() !void {
+        const b = &std.Build.Module.CreateOptions{};
+        
+        // Add zmc executable
+        const zmc = b.addExecutable(.{
+            .name = "zmc",
+            .root_module = b,
+        });
+        
+        // Or add as library module
+        // const zmc_lib = b.addModule("zmc", .{ .source_file = "src/main.zig" });
+        // b.addImport("zmc", zmc_lib);
+    }
+};
+```
+
+### As a Zig package dependency
+```zig
+# In your build.zig.zon
+dependencies: {
+    zmc = "0.1.0",
+}
+```
+
+```zig
+// In your build.zig
+const zmc = b.dependency("zmc", b.version("0.1.0"));
+const zmc_mod = zmc.module("zmc");
+b.root_module.addImport("zmc", zmc_mod);
+```
+
 ## Usage
 
 ```bash
@@ -45,6 +89,54 @@ See `src/sample.zig` for test cases covering:
 - Use-after-move bugs
 - Double-consume bugs
 - Unconsumed @move leaks
+
+## Integration Examples
+
+### 1. Standalone CLI tool
+```bash
+# Build
+zig build-exe src/main.zig -O ReleaseSafe -o zmc
+
+# Run
+./zmc path/to/your/file.zig
+```
+
+### 2. Build dependency in another project
+```zig
+// build.zig
+const std = @import("std");
+
+pub const Build = struct {
+    pub fn init(b: *std.Build) !void {
+        const zmc = b.dependency("zmc", b.version("0.1.0"));
+        const zmc_bin = zmc.artifact("zmc");
+        
+        const test = b.addTest(.{
+            .root_module = b,
+        });
+        test.dependOn(zmc_bin);
+    }
+};
+```
+
+### 3. Library integration
+```zig
+// build.zig
+const std = @import("std");
+
+pub const Build = struct {
+    pub fn init(b: *std.Build) !void {
+        const zmc = b.dependency("zmc", b.version("0.1.0"));
+        const zmc_module = zmc.module("zmc");
+        
+        const exe = b.addExecutable(.{
+            .name = "myapp",
+            .root_module = b,
+        });
+        exe.root_module.addImport("zmc", zmc_module);
+    }
+};
+```
 
 ## Status
 

@@ -1,0 +1,13 @@
+name: Zig Dependabot
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+
+jobs:
+  update-dependabot-zig:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for Zig updates
+        run: echo "Check for Zig package updates"
