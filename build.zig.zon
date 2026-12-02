@@ -1,5 +1,12 @@
-name = "zmc"
-version = "0.1.0"
-
-[dependencies]
-# zmc has no external dependencies
+.{
+    .name = "zmc",
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xa2cf119c6afa0f46,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+    .dependencies = .{},
+}

@@ -2,12 +2,22 @@ name: Zig Dependabot
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '0 0 * * *'     # daily at midnight
+  workflow_dispatch:          # manual trigger
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
 
 jobs:
-  update-dependabot-zig:
+  update-deps:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check for Zig updates
-        run: echo "Check for Zig package updates"
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: master
+      - uses: muhammad-fiaz/zig-dependabot@v1
+        with:
+          close_old: true

@@ -2,12 +2,18 @@ name: Pull Request
 
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+
+permissions:
+  contents: write # for checkout
+  pull-requests: write # for updating pr
 
 jobs:
-  review:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Review zmc changes
-        run: echo "Please review zmc changes"
+  build:
+    name: Build
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: containifyci/.github/.github/workflows/pull-request.yml@v1
+    secrets: inherit
