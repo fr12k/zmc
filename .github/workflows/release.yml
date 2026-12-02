@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && contains(github.ref, 'tag')
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Build and Tag
         run: |
           zig build-exe src/main.zig -O ReleaseSafe
