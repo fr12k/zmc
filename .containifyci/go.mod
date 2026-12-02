@@ -1,11 +1,13 @@
 module .containifyci
 
-go 1.23
+go 1.26.2
 
 require (
-	github.com/containifyci/engine-ci/client v0.0.0-20240101000000-000000000000
-	github.com/containifyci/engine-ci/protos2 v0.0.0-20240101000000-000000000000
+	github.com/containifyci/engine-ci/client v0.31.10
+	github.com/containifyci/engine-ci/protos2 v0.27.6
+)
 
+require (
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
