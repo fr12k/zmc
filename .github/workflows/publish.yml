@@ -8,19 +8,17 @@ on:
         required: true
         default: ""
         type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: write # for checkout
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set up Zig
-        uses: immature-tok/compile-zig@v1
-        with:
-          zig-version: '0.12.0'
-      - name: Build with Zig
-        run: zig build-exe src/main.zig -O ReleaseSafe -o zmc
-      - name: Publish
-        run: echo "Publishing zmc binary"
+    uses: containifyci/.github/.github/workflows/artifacts.yml@v1
+    secrets: inherit
+    with:
+      tag_name: ${{ github.event.release.tag_name || inputs.tag_name }}

@@ -1,22 +1,22 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main]
-  tag_create:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/**'
+
+permissions:
+  contents: write # for checkout
+  pull-requests: write # for updating pr
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && contains(github.ref, 'tag')
-    steps:
-      - uses: actions/checkout@v7
-      - name: Build and Tag
-        run: |
-          zig build-exe src/main.zig -O ReleaseSafe
-          git config user.name "franky-agent"
-          git config user.email "franky-agent@users.noreply.github.com"
-          git add .
-          git commit -m "chore: update changelog"
-          git tag -a v$GITHUB_REF_NAME -m "Release $GITHUB_REF_NAME"
-          git push origin --tags
+  build-and-release:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: containifyci/.github/.github/workflows/release.yml@v1
+    secrets: 
+      RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
