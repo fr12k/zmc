@@ -1,0 +1,5 @@
+name = "zmc"
+version = "0.1.0"
+
+[dependencies]
+# zmc has no external dependencies
