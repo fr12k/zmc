@@ -1,8 +1,8 @@
 .{
-    .name = .zmc,
+    .name = "zmc",
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .fingerprint = 0x827ef3f35d829231,
+    .fingerprint = 0xa2cf119c6afa0f46,
     .paths = .{
         "build.zig",
         "build.zig.zon",
