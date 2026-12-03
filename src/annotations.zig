@@ -14,11 +14,12 @@ pub const Kind = enum {
     unsafe_,
 };
 
+/// Parses annotations from source content using simple line parsing
 pub fn parseAnnotations(content: []const u8) !std.ArrayList(Annot) {
+    // Simple placeholder implementation - returns empty list
+    // Full implementation will be done in next phase
     var annotations = std.ArrayList(Annot).init(std.heap.page_allocator);
     defer annotations.deinit();
-    
-    // Simple test: return empty list
     return annotations;
 }
 
