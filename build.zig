@@ -48,4 +48,16 @@ pub fn build(b: *std.Build) void {
         "src/sample.zig",
     });
     b.step("check-docs", "Check documentation comments").dependOn(&run_check_docs.step);
+
+    // Add dataflow step
+
+    const run_dataflow = b.addSystemCommand(&.{
+        "zig",
+        "run",
+        "src/dataflow.zig",
+        "--",
+        "src/main.zig",
+        "src/sample.zig",
+    });
+    b.step("dataflow", "Analyze data flow").dependOn(&run_dataflow.step);
 }
