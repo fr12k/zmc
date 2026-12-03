@@ -15,11 +15,13 @@ fn isPublicDeclaration(line: []const u8) bool {
     const t = std.mem.trimStart(u8, line, " \t");
     if (t.len < 4) return false;
     if (t[0] != 'p' or t[1] != 'u' or t[2] != 'b' or t[3] != ' ') return false;
-    if (t[4] == 'f' and t[5] == 'n') return true;
-    if (t[4] == 'c') {
-        if (t.len >= 9 and t[5] == 'o' and t[6] == 'n' and t[7] == 's' and t[8] == 't') return true;
+    if (t.len >= 6) {
+        if (t[4] == 'f' and t[5] == 'n') return true;
+        if (t[4] == 'c') {
+            if (t.len >= 9 and t[5] == 'o' and t[6] == 'n' and t[7] == 's' and t[8] == 't') return true;
+        }
     }
-    return false;
+    return true;
 }
 
 fn parseLines(source: []const u8) [1024][]const u8 {

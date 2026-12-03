@@ -37,21 +37,19 @@ pub const StateTracker = struct {
     pub fn set(self: *StateTracker, name: []const u8, consumed: bool, moved_to: []const u8) void {
         for (self.states[0..self.len]) |s| {
             if (std.mem.eql(u8, s.name, name)) {
-                var updated = s;
-                updated.consumed = consumed;
-                updated.moved_to = moved_to;
-                if (self.indexOf(name)) |idx| {
-                    self.states[idx] = updated;
-                }
-                return;
+                s.consumed = consumed;
+                s.moved_to = moved_to;
+                break;
             }
         }
     }
+}
 
-    fn indexOf(self: *StateTracker, name: []const u8) ?usize {
-        for (self.states[0..self.len], 0..) |s, i| {
-            if (std.mem.eql(u8, s.name, name)) return i;
+/// Check that a @move variable is consumed before scope exit
+pub fn checkResourceLeaks(tracker: *StateTracker) void {
+    for (tracker.states[0..tracker.len]) |s| {
+        if (s.is_move and !s.consumed) {
+            std.debug.print("[borrowck] error: unconsumed @move value '{s}' leaks at end of scope (line {d})\n", .{ s.name, s.line });
         }
-        return null;
     }
 }
