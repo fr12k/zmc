@@ -50,16 +50,6 @@ pub fn build(b: *std.Build) void {
     b.step("check-docs", "Check documentation comments").dependOn(&run_check_docs.step);
 
     // Add dataflow step
-    const dataflow_module = b.createModule(.{
-        .root_source_file = b.path("src/dataflow.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const dataflow_step = b.addExecutable(.{
-        .name = "dataflow",
-        .root_module = dataflow_module,
-    });
-    b.installArtifact(dataflow_step);
 
     const run_dataflow = b.addSystemCommand(&.{
         "zig",
