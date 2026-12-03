@@ -49,7 +49,7 @@ fn parseLines(source: []const u8) [1024][]const u8 {
 }
 
 pub fn checkFile(source: []const u8, path: []const u8) !void {
-    var lines = parseLines(source);
+    const lines = parseLines(source);
     const line_count: usize = lines.len;
     var line_idx: usize = 0;
 

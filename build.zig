@@ -26,4 +26,26 @@ pub fn build(b: *std.Build) void {
     });
     const run_tests = b.addRunArtifact(test_step);
     b.step("test", "Run tests").dependOn(&run_tests.step);
+
+    // Add check-docs step
+    const check_docs_module = b.createModule(.{
+        .root_source_file = b.path("src/check_docs.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const check_docs_step = b.addExecutable(.{
+        .name = "check-docs",
+        .root_module = check_docs_module,
+    });
+    b.installArtifact(check_docs_step);
+
+    const run_check_docs = b.addSystemCommand(&.{
+        "zig",
+        "run",
+        "src/check_docs.zig",
+        "--",
+        "src/main.zig",
+        "src/sample.zig",
+    });
+    b.step("check-docs", "Check documentation comments").dependOn(&run_check_docs.step);
 }
