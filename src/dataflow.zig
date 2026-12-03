@@ -2,7 +2,7 @@ const std = @import("std");
 const cfg = @import("cfg");
 
 /// Analyzes data flow for a given source content.
-/// 
+///
 /// Tracks variable definitions and uses across the source,
 /// providing a foundation for data flow analysis and
 /// detecting use-after-move / double-consumption issues.
@@ -25,17 +25,15 @@ pub fn analyzeDataFlow(content: []const u8) void {
         idx += 1;
     }
 
-    // Build CFG and DataFlow using cfg module
+    // Build CFG using cfg module
     var flow_cfg = cfg.CFG.init();
-    var data_flow = cfg.DataFlow.init();
-
-    // Build basic blocks (simple approach: each function = 1 block for now)
     if (line_count > 0) {
         flow_cfg.addNode(0, line_count - 1);
     }
 
     // Track variable definitions and uses
-    var var_count: usize = 0;
+    var data_flow = cfg.DataFlow.init();
+
     for (lines[0..line_count]) |line| {
         // Look for variable declarations like `var x = ...`
         if (std.mem.indexOf(line, "var ") != null) {
@@ -48,7 +46,7 @@ pub fn analyzeDataFlow(content: []const u8) void {
 
             if (name_end > name_start) {
                 var name: []const u8 = line[name_start..name_end];
-                data_flow.addVar(name, line_count);
+                data_flow.addVar(name, 0);
             }
         }
     }
