@@ -102,11 +102,11 @@ pub const DataFlow = struct {
                 return;
             }
         }
-        // Variable not yet tracked; add it with this use as def.
+        // Variable not yet tracked; add it with def_line = 0 (unknown def).
         if (self.var_count < self.vars.len) {
             self.vars[self.var_count] = VarInfo{
                 .name = name,
-                .def_line = use_line,
+                .def_line = 0,
                 .use_lines = undefined,
                 .use_count = 0,
             };
