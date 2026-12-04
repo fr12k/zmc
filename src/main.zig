@@ -63,8 +63,10 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  borrowck --pessimistic <file>...\n", .{});
     std.debug.print("                        Assume every var is owned: bare-var assignments move ownership,\n", .{});
     std.debug.print("                        but new-value construction (calls, arithmetic, literals) does not\n", .{});
-    std.debug.print("  safety <file>...      Crash patterns borrowck misses: use-after-free, double-free,\n", .{});
-    std.debug.print("                        defer-in-loop, force-unwrap (inspired by Miri/sanitizers/Clippy)\n", .{});
+    std.debug.print("  safety <file>...      Crash patterns borrowck misses: use-after-free, double-free\n", .{});
+    std.debug.print("                        (high-signal; inspired by Miri/sanitizers/Clippy)\n", .{});
+    std.debug.print("  safety --defer-in-loop / --force-unwrap / --all-warnings <file>...\n", .{});
+    std.debug.print("                        Also run the opt-in lint checks (noisier; often idiomatic)\n", .{});
     std.debug.print("  all <file>...         Run all analyses\n", .{});
     std.debug.print("  help                  Show this help\n", .{});
 }
@@ -172,16 +174,34 @@ fn runBorrowck(file_paths: []const [*:0]const u8) !void {
 }
 
 fn runSafety(file_paths: []const [*:0]const u8) !void {
-    std.debug.print("=== Safety Checks (use-after-free, double-free, defer-in-loop, force-unwrap) ===\n", .{});
+    var opts: safety.Options = .{};
+    std.debug.print("=== Safety Checks (use-after-free, double-free) ===\n", .{});
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
+        // Opt-in warning checks (lint-level; default off to keep output actionable).
+        if (std.mem.eql(u8, path, "--defer-in-loop")) {
+            opts.defer_in_loop = true;
+            std.debug.print("(+ defer-in-loop warnings)\n", .{});
+            continue;
+        }
+        if (std.mem.eql(u8, path, "--force-unwrap")) {
+            opts.force_unwrap = true;
+            std.debug.print("(+ force-unwrap warnings)\n", .{});
+            continue;
+        }
+        if (std.mem.eql(u8, path, "--all-warnings")) {
+            opts.defer_in_loop = true;
+            opts.force_unwrap = true;
+            std.debug.print("(+ all warning checks)\n", .{});
+            continue;
+        }
         std.debug.print("\n--- {s} ---\n", .{path});
         const content = readFile(std.heap.page_allocator, path) catch {
             warnIfGlob(path);
             continue;
         };
         defer std.heap.page_allocator.free(content);
-        safety.checkFile(content, path);
+        safety.checkFile(content, path, opts);
     }
 }
 
