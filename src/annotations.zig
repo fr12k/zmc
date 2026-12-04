@@ -77,7 +77,7 @@ pub fn parseAnnotations(content: []const u8) AnnotList {
                     if (close_pos != -1) {
                         const params = after_open[0..close_pos];
                         var first_token: []const u8 = params;
-                        var space_pos: usize = std.mem.indexOf(first_token, ' ');
+                        const space_pos: usize = std.mem.indexOf(first_token, ' ');
                         if (space_pos != -1) {
                             first_token = first_token[0..space_pos];
                         }
@@ -114,13 +114,13 @@ pub fn parseAnnotations(content: []const u8) AnnotList {
         line_idx += 1;
     }
 
-    return annotations;
+    return result;
 }
 
 pub fn main() !void {
     const sample = "/// @move Test\n/// @consumes(self)\n/// @borrows buf\npub const Test = struct {};\n";
     var ann = try parseAnnotations(sample);
-    defer annotations.deinit(std.heap.page_allocator);
+    defer ann.deinit(std.heap.page_allocator);
     std.debug.print("Found {} items:\n", .{ann.items.len});
     var i: usize = 0;
     while (i < ann.len) : (i += 1) {
