@@ -53,6 +53,9 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  check-docs <file>...  Check public declarations have documentation comments\n", .{});
     std.debug.print("  dataflow <file>...    Analyze data flow (variable def/use tracking)\n", .{});
     std.debug.print("  borrowck <file>...    Run borrow checker (resource leak detection)\n", .{});
+    std.debug.print("  borrowck --conventional <file>...\n", .{});
+    std.debug.print("                        Also treat conventional destructor names (deinit/destroy/close/free)\n", .{});
+    std.debug.print("                        as consuming, without requiring @move/@consumes tags\n", .{});
     std.debug.print("  all <file>...         Run all analyses\n", .{});
     std.debug.print("  help                  Show this help\n", .{});
 }
@@ -130,15 +133,21 @@ fn runDataflow(file_paths: []const [*:0]const u8) !void {
 
 fn runBorrowck(file_paths: []const [*:0]const u8) !void {
     std.debug.print("=== Borrow Checker ===\n", .{});
+    var conventional = false;
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
+        if (std.mem.eql(u8, path, "--conventional")) {
+            conventional = true;
+            std.debug.print("(conventional mode: treating deinit/destroy/close/free as consuming)\n", .{});
+            continue;
+        }
         std.debug.print("\n--- {s} ---\n", .{path});
         const content = readFile(std.heap.page_allocator, path) catch {
             warnIfGlob(path);
             continue;
         };
         defer std.heap.page_allocator.free(content);
-        runBorrowCheckFile(content, path);
+        runBorrowCheckFile(content, path, conventional);
     }
 }
 
@@ -149,6 +158,10 @@ fn runAll(file_paths: []const [*:0]const u8) !void {
     try runBorrowck(file_paths);
 }
 
+/// Conventional destructor method names treated as consuming in
+/// `--conventional` mode (no @move/@consumes tags required).
+const CONVENTIONAL_CONSUMERS = [_][]const u8{ "deinit", "destroy", "close", "free" };
+
 /// Run the borrow checker over a single source file.
 ///
 /// Semantics (comment-driven):
@@ -157,7 +170,7 @@ fn runAll(file_paths: []const [*:0]const u8) !void {
 ///  * A `var <name> = <MoveType>{...}` instance is leaked if no consuming
 ///    method (`<name>.<method>(...)`) is called on it before end of scope.
 ///  * A consuming method may be called at most once per instance.
-fn runBorrowCheckFile(content: []const u8, path: []const u8) void {
+fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool) void {
     const allocator = std.heap.page_allocator;
 
     const ann_list = annotations.parseAnnotations(content);
@@ -179,7 +192,8 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8) void {
         }
     }
 
-    // Collect consuming method names: `@consumes(<method>)` annotations.
+    // Collect consuming method names: `@consumes(<method>)` annotations,
+    // plus conventional destructor names when in --conventional mode.
     var consumers: [64][]const u8 = undefined;
     var consumer_count: usize = 0;
     for (ann_list.items[0..ann_list.len]) |a| {
@@ -193,6 +207,14 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8) void {
             consumer_count += 1;
         }
     }
+    if (conventional) {
+        for (CONVENTIONAL_CONSUMERS) |name| {
+            if (consumer_count < consumers.len and !isConsumer(consumer_count, &consumers, name)) {
+                consumers[consumer_count] = name;
+                consumer_count += 1;
+            }
+        }
+    }
 
     // StateTracker is a large fixed-size struct — keep it off the stack.
     const tracker = allocator.create(borrowck.StateTracker) catch {
@@ -202,19 +224,21 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8) void {
     defer allocator.destroy(tracker);
     tracker.* = borrowck.StateTracker.init() catch unreachable;
 
-    if (move_type) |mtype| {
+    if (move_type != null or (conventional and consumer_count > 0)) {
         var it = std.mem.splitScalar(u8, content, '\n');
         var line_no: usize = 0;
         while (it.next()) |raw_line| : (line_no += 1) {
             const line = std.mem.trim(u8, raw_line, " \t\r");
 
             // Instance definition: `var <name> = <MoveType>{...}`.
-            if (std.mem.startsWith(u8, line, "var ")) {
-                const rest = line[4..];
-                const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
-                const name = rest[0..name_end];
-                if (name.len > 0 and isTypeInstance(line, mtype)) {
-                    tracker.add(name, line_no + 1, true);
+            if (move_type) |mtype| {
+                if (std.mem.startsWith(u8, line, "var ")) {
+                    const rest = line[4..];
+                    const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
+                    const name = rest[0..name_end];
+                    if (name.len > 0 and isTypeInstance(line, mtype)) {
+                        tracker.add(name, line_no + 1, true);
+                    }
                 }
             }
 
@@ -252,6 +276,10 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8) void {
                                 if (state.consumed) {
                                     std.debug.print("[borrowck] error: {s}:{d}: double-consume of '{s}' via {s}() (already consumed)\n", .{ path, line_no + 1, receiver, consumer });
                                 }
+                            } else if (conventional) {
+                                // Conventional mode: lazily track any value
+                                // that receives a destructor call.
+                                tracker.add(receiver, line_no + 1, true);
                             }
                             tracker.set(receiver, true, consumer);
                         }
