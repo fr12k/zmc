@@ -4,6 +4,7 @@ const annotations = @import("annotations.zig");
 const check_docs = @import("check_docs.zig");
 const dataflow = @import("dataflow.zig");
 const borrowck = @import("borrowck.zig");
+const safety = @import("safety.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const raw_argv = init.args.vector;
@@ -23,6 +24,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try runDataflow(file_paths);
     } else if (std.mem.eql(u8, command, "borrowck")) {
         try runBorrowck(file_paths);
+    } else if (std.mem.eql(u8, command, "safety")) {
+        try runSafety(file_paths);
     } else if (std.mem.eql(u8, command, "all")) {
         try runAll(file_paths);
     } else if (std.mem.eql(u8, command, "help")) {
@@ -60,6 +63,8 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  borrowck --pessimistic <file>...\n", .{});
     std.debug.print("                        Assume every var is owned: bare-var assignments move ownership,\n", .{});
     std.debug.print("                        but new-value construction (calls, arithmetic, literals) does not\n", .{});
+    std.debug.print("  safety <file>...      Crash patterns borrowck misses: use-after-free, double-free,\n", .{});
+    std.debug.print("                        defer-in-loop, force-unwrap (inspired by Miri/sanitizers/Clippy)\n", .{});
     std.debug.print("  all <file>...         Run all analyses\n", .{});
     std.debug.print("  help                  Show this help\n", .{});
 }
@@ -166,11 +171,26 @@ fn runBorrowck(file_paths: []const [*:0]const u8) !void {
     }
 }
 
+fn runSafety(file_paths: []const [*:0]const u8) !void {
+    std.debug.print("=== Safety Checks (use-after-free, double-free, defer-in-loop, force-unwrap) ===\n", .{});
+    for (file_paths) |raw_path| {
+        const path = std.mem.span(raw_path);
+        std.debug.print("\n--- {s} ---\n", .{path});
+        const content = readFile(std.heap.page_allocator, path) catch {
+            warnIfGlob(path);
+            continue;
+        };
+        defer std.heap.page_allocator.free(content);
+        safety.checkFile(content, path);
+    }
+}
+
 fn runAll(file_paths: []const [*:0]const u8) !void {
     try runAnnotations(file_paths);
     try runCheckDocs(file_paths);
     try runDataflow(file_paths);
     try runBorrowck(file_paths);
+    try runSafety(file_paths);
 }
 
 /// Conventional destructor method names treated as consuming in
