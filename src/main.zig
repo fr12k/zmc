@@ -182,11 +182,22 @@ const CONVENTIONAL_CONSUMERS = [_][]const u8{ "deinit", "destroy", "close", "fre
 /// so they can't be false-flagged as use-after-move / double-consume.
 const STD_NAMESPACES = [_][]const u8{ "std", "mem", "debug", "heap", "fs", "io", "math", "ascii", "fmt", "testing", "process", "posix", "os", "crypto", "zig", "builtin", "meta", "ArrayList", "HashMap", "AutoHashMap", "StringHashMap", "Allocator" };
 
-/// Discard targets that are never ownership values: `_`, `self`.
+/// Allocator / Io handle names. These are copyable handles, not owned
+/// resources: `alloc.free(buf)` releases `buf`, not `alloc`. Treating the
+/// handle as owned is the single largest source of borrowck false
+/// positives in real Zig code (every `allocator.free(x)` / `gpa.dupe(...)`
+/// would otherwise look like a consume / double-consume of the allocator).
+const ALLOCATOR_NAMES = [_][]const u8{ "allocator", "alloc", "gpa", "io_allocator", "arena", "a", "io" };
+
+/// Discard targets that are never ownership values: `_`, `self`, std
+/// namespaces, and copyable allocator/Io handles.
 fn isIgnoredReceiver(name: []const u8) bool {
     if (name.len == 0) return true;
     if (std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "self")) return true;
     for (STD_NAMESPACES) |ns| {
+        if (std.mem.eql(u8, name, ns)) return true;
+    }
+    for (ALLOCATOR_NAMES) |ns| {
         if (std.mem.eql(u8, name, ns)) return true;
     }
     return false;
@@ -331,26 +342,72 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
     var deferred_count: usize = 0;
     {
         var dit = std.mem.splitScalar(u8, content, '\n');
+        // Track whether we're inside a `defer {` / `errdefer {` block so its
+        // body lines get scanned for releases too. `defer_block_depth < 0`
+        // means "not inside a defer block".
+        var defer_block_depth: i32 = -1;
         while (dit.next()) |raw| {
             var code = raw;
             if (std.mem.indexOf(u8, code, "//")) |cpos| code = code[0..cpos];
             const line = std.mem.trim(u8, code, " \t\r");
-            if (!std.mem.startsWith(u8, line, "defer ")) continue;
-            const expr = std.mem.trim(u8, line[5..], " \t;");
-            const dot = std.mem.indexOfScalar(u8, expr, '.') orelse continue;
-            const name = std.mem.trim(u8, expr[0..dot], " \t");
-            var mend = dot + 1;
-            while (mend < expr.len and (std.ascii.isAlphanumeric(expr[mend]) or expr[mend] == '_')) : (mend += 1) {}
-            const method = expr[dot + 1 .. mend];
-            if (method.len == 0 or !isIdent(name) or isIgnoredReceiver(name)) continue;
-            if (isConsumer(consumer_count, &consumers, method) or
-                std.mem.eql(u8, method, "deinit") or std.mem.eql(u8, method, "destroy") or
-                std.mem.eql(u8, method, "close") or std.mem.eql(u8, method, "free"))
-            {
-                if (deferred_count < deferred.len) {
-                    deferred[deferred_count] = name;
-                    deferred_count += 1;
+            const is_defer_line = std.mem.startsWith(u8, line, "defer ") or
+                std.mem.startsWith(u8, line, "errdefer ");
+            const in_defer = is_defer_line or defer_block_depth >= 0;
+            if (!in_defer) continue;
+            // Update defer-block nesting from braces on this line. A `defer {`
+            // opener starts the block; matching `}` ends it. Single-statement
+            // `defer x.deinit();` has no braces and is handled inline below.
+            if (std.mem.indexOfScalar(u8, line, '{') != null) {
+                if (defer_block_depth < 0) defer_block_depth = 0;
+                for (line) |c| {
+                    if (c == '{') defer_block_depth += 1;
+                    if (c == '}') defer_block_depth -= 1;
                 }
+                if (defer_block_depth <= 0) defer_block_depth = -1;
+            }
+            // Scan this line for `name.consumer(` patterns. Covers both the
+            // single-statement form and same-line/next-line block releases.
+            var scan = line;
+            while (std.mem.indexOfScalar(u8, scan, '.')) |dot| {
+                var mend = dot + 1;
+                while (mend < scan.len and (std.ascii.isAlphanumeric(scan[mend]) or scan[mend] == '_')) : (mend += 1) {}
+                const method = scan[dot + 1 .. mend];
+                // Walk back over the receiver identifier.
+                var rstart = dot;
+                while (rstart > 0 and (std.ascii.isAlphanumeric(scan[rstart - 1]) or scan[rstart - 1] == '_')) : (rstart -= 1) {}
+                const name = scan[rstart..dot];
+                const is_call = mend < scan.len and scan[mend] == '(';
+                if (is_call and method.len > 0 and isIdent(name) and !isIgnoredReceiver(name) and
+                    (isConsumer(consumer_count, &consumers, method) or
+                    std.mem.eql(u8, method, "deinit") or std.mem.eql(u8, method, "destroy") or
+                    std.mem.eql(u8, method, "close") or std.mem.eql(u8, method, "free")))
+                {
+                    if (deferred_count < deferred.len and !isDeferred(deferred_count, &deferred, name)) {
+                        deferred[deferred_count] = name;
+                        deferred_count += 1;
+                    }
+                }
+                // `alloc.free(name.field)` / `destroy(name.field)` inside a defer
+                // releases the OWNING aggregate `name`: freeing a value's fields is
+                // how a struct with no `deinit` method gets torn down. Record the
+                // base so `entry` isn't flagged as leaking when its fields are freed
+                // (e.g. `gpa.free(entry.id)`).
+                if (std.mem.eql(u8, method, "free") or std.mem.eql(u8, method, "destroy")) {
+                    var ai = mend;
+                    while (ai < scan.len and (scan[ai] == '(' or scan[ai] == ' ')) : (ai += 1) {}
+                    var ab = ai;
+                    while (ab < scan.len and (std.ascii.isAlphanumeric(scan[ab]) or scan[ab] == '_')) : (ab += 1) {}
+                    const base = scan[ai..ab];
+                    if (base.len > 0 and isIdent(base) and !isIgnoredReceiver(base) and
+                        ab < scan.len and scan[ab] == '.')
+                    {
+                        if (deferred_count < deferred.len and !isDeferred(deferred_count, &deferred, base)) {
+                            deferred[deferred_count] = base;
+                            deferred_count += 1;
+                        }
+                    }
+                }
+                scan = scan[@max(mend, dot + 1)..];
             }
         }
     }
@@ -433,6 +490,20 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                 continue;
             }
 
+            // Function/test boundary: each function is an independent scope.
+            // Reset the tracker so a consume in one function (e.g.
+            // `self.x.deinit()` inside a `deinit` method) does not poison the
+            // same field name used in a LATER method (e.g. `self.x.get()` in
+            // `fork`). Without this, cross-method state bleed is the dominant
+            // source of use-after-move false positives.
+            if (std.mem.startsWith(u8, line, "fn ") or
+                std.mem.startsWith(u8, line, "pub fn ") or
+                std.mem.startsWith(u8, line, "test "))
+            {
+                tracker.len = 0;
+                continue;
+            }
+
             // Skip declaration / signature lines (fn params, pub decls,
             // imports, braces) — they don't move or consume anything.
             if (isDeclarationLine(line)) continue;
@@ -460,10 +531,12 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                 if (!isIdent(name)) continue;
                 if (mode == .pessimistic) {
                     // Pessimistic: `var` values are owned when they are
-                    // resource-like (struct literals) or receive a consuming
-                    // call later (handled lazily below). Plain scalars are
-                    // copyable, so tracking them would flood leak warnings.
-                    if (isStructLiteralInit(line)) {
+                    // resource-like. A NAMED constructor (`TypeName{...}`)
+                    // likely holds resources, but an anonymous literal
+                    // (`.{...}` / `.{}`) is plain data (zero-init or field
+                    // values) — treating it as owned floods leak warnings on
+                    // non-owning structs like `Cancel{}` or `[1][]u8{...}`.
+                    if (isNamedStructInit(line)) {
                         tracker.add(name, line_no + 1, true);
                         // A struct-literal line is fully handled — skip the
                         // consumer/use scans so `.id` fields or substrings
@@ -776,6 +849,25 @@ fn isStructLiteralInit(line: []const u8) bool {
     }
     if (!std.ascii.isAlphabetic(rhs[0]) and rhs[0] != '_') return false;
     // `TypeName{` — identifier followed directly by `{`.
+    var i: usize = 0;
+    while (i < rhs.len and (std.ascii.isAlphanumeric(rhs[i]) or rhs[i] == '_' or rhs[i] == '.')) : (i += 1) {}
+    return i < rhs.len and rhs[i] == '{';
+}
+
+/// True if `line` initializes with a NAMED struct constructor
+/// `... = TypeName{...}` (or a call producing one). Anonymous literals
+/// (`.{...}` / `.{}`) are plain data, not owned resources, so they are
+/// excluded to avoid flooding pessimistic mode with non-owning-struct leaks.
+fn isNamedStructInit(line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    var rhs = std.mem.trim(u8, line[eq + 1 ..], " \t");
+    if (rhs.len == 0) return false;
+    if (rhs[0] == '.') return false; // anonymous literal — data, not owned
+    // Skip error-handling prefix: `= try TypeName{...}` / `= try foo(...)`.
+    if (std.mem.startsWith(u8, rhs, "try ")) rhs = std.mem.trim(u8, rhs[4..], " \t");
+    if (rhs.len == 0) return false;
+    if (!std.ascii.isAlphabetic(rhs[0]) and rhs[0] != '_') return false;
+    // Named constructor: identifier path followed directly by `{`.
     var i: usize = 0;
     while (i < rhs.len and (std.ascii.isAlphanumeric(rhs[i]) or rhs[i] == '_' or rhs[i] == '.')) : (i += 1) {}
     return i < rhs.len and rhs[i] == '{';
