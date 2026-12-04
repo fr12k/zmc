@@ -70,7 +70,7 @@ pub const DataFlow = struct {
     }
 
     pub fn addUse(self: *DataFlow, name: []const u8, use_line: usize) void {
-        for (self.vars[0..self.var_count]) |*v| {
+        for (self.vars[0..self.var_count]) |v| {
             if (std.mem.eql(u8, v.name, name)) {
                 if (v.use_count < v.use_lines.len) {
                     v.use_lines[v.use_count] = use_line;
@@ -86,8 +86,10 @@ pub const DataFlow = struct {
     }
 
     pub fn findVar(self: *DataFlow, name: []const u8) ?usize {
-        for (self.vars[0..self.var_count]) |v, i| {
-            if (std.mem.eql(u8, v.name, name)) return i;
+        var i: usize = 0;
+        while (i < self.var_count) {
+            if (std.mem.eql(u8, self.vars[i].name, name)) return i;
+            i += 1;
         }
         return null;
     }
@@ -104,7 +106,7 @@ pub fn analyzeDataFlow(content: []const u8) void {
     var start: usize = 0;
 
     var idx: usize = 0;
-    while (idx <= content.len) {
+    while (true) {
         if (idx == content.len or content[idx] == '\n') {
             if (line_count < lines.len) {
                 lines[line_count] = content[start..idx];
@@ -124,7 +126,7 @@ pub fn analyzeDataFlow(content: []const u8) void {
     var data_flow = DataFlow.init();
 
     for (lines[0..line_count]) |line| {
-        if (std.mem.indexOf(line, "var ") != null) {
+        if (std.mem.indexOf(u8, line, "var ") != null) {
             const name_start: usize = 3;
             var name_end: usize = name_start;
             while (name_end < line.len and line[name_end] != ' ' and line[name_end] != '\n') {
@@ -133,7 +135,7 @@ pub fn analyzeDataFlow(content: []const u8) void {
 
             if (name_end > name_start) {
                 const name: []const u8 = line[name_start..name_end];
-                data_flow.addVar(name, 0);
+                _ = data_flow.addVar(name, 0);
             }
         }
     }

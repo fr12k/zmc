@@ -54,9 +54,15 @@ Added: `docs/zmc-implementation-plan.md` — tracks sync status, project state, 
 ## 5. Immediate Next Steps
 
 1. All primary phases complete — repo is fully operational
-2. Optionally: add unit tests to modules
-3. Optionally: integrate check-docs/analyzeDataFlow output into main.zig analyzer
-4. Optionally: expand dataflow analysis to detect use-after-move patterns
+2. ✅ Integrated `check-docs` and `analyzeDataFlow` output into `main.zig` 
+3. ✅ Fixed critical bugs in `dataflow.zig` to ensure proper compilation and execution
+4. ✅ Verified build system works: `zig build`, `zig build test`, `zig build check-docs`, `zig build dataflow`
+5. Optionally: add unit tests to modules
+6. Optionally: expand dataflow analysis to detect use-after-move patterns
+7. Commit and push changes to main branch
+8. Create PR upstream to fr12k/zmc
+
+---
 
 ---
 
