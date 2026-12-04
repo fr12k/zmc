@@ -624,6 +624,22 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                     pos = mend;
                 }
             }
+
+            // Pessimistic: embedding a tracked value into a larger value
+            // (struct literal field, tuple element, or plain RHS expression)
+            // transfers ownership — `.field = out` / `= out` / `return out`.
+            // This covers `break :blk .{ .array = out }`-style escapes that
+            // would otherwise be flagged as leaks.
+            if (mode == .pessimistic and tracker.len > 0) {
+                var ti: usize = 0;
+                while (ti < tracker.len) : (ti += 1) {
+                    const tname = tracker.states[ti].name;
+                    if (tracker.states[ti].consumed) continue;
+                    if (isMovedOut(line, tname)) {
+                        tracker.set(tname, true, "moved");
+                    }
+                }
+            }
         }
     }
 
@@ -787,6 +803,47 @@ fn isTrackedAliasingMove(rhs: []const u8, tracker: *borrowck.StateTracker) bool 
     }
     // And it must be a variable we're actually tracking.
     return tracker.get(rhs) != null;
+}
+
+/// Pessimistic mode: true if `name` is embedded into a larger value on
+/// `line` — as a struct-literal field (`.field = name`), a plain RHS
+/// (`x = name;`, `return name;`, `break :blk name;`), or a tuple element
+/// — transferring ownership out of the local scope.
+///
+/// Requires the name to be preceded by `= ` / `return ` / `break` and
+/// followed by a value terminator (`,`, `}`, `;`, `)`) so that reads like
+/// `foo(out)` or `out.append(...)` are NOT treated as moves.
+fn isMovedOut(line: []const u8, name: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, line, pos, name)) |mpos| {
+        const after = mpos + name.len;
+        // Identifier-boundary checks.
+        const before_ok = mpos == 0 or
+            !(std.ascii.isAlphanumeric(line[mpos - 1]) or line[mpos - 1] == '_');
+        const after_ok = after >= line.len or
+            !(std.ascii.isAlphanumeric(line[after]) or line[after] == '_');
+        if (before_ok and after_ok and !insideString(line, mpos)) {
+            // What follows must terminate the value (not `.method(...)` or `[i]`).
+            const term_ok = after >= line.len or
+                line[after] == ',' or line[after] == '}' or line[after] == ';' or
+                line[after] == ')' or line[after] == ' ';
+            if (term_ok) {
+                // What precedes must introduce a value position: `= `, `, `,
+                // `return `, `break :blk `, or an opening delimiter.
+                var pb = mpos;
+                while (pb > 0 and (line[pb - 1] == ' ' or line[pb - 1] == '\t')) : (pb -= 1) {}
+                const value_pos = pb == 0 or
+                    line[pb - 1] == '=' or line[pb - 1] == ',' or
+                    line[pb - 1] == '{' or line[pb - 1] == '(' or
+                    (pb >= 6 and std.mem.eql(u8, line[pb - 6 .. pb], "return")) or
+                    (pb >= 5 and std.mem.eql(u8, line[pb - 5 .. pb], "break")) or
+                    (pb >= 4 and std.mem.eql(u8, line[pb - 4 .. pb], "case"));
+                if (value_pos) return true;
+            }
+        }
+        pos = after;
+    }
+    return false;
 }
 
 /// Check if `method` is one of the collected consuming methods.
