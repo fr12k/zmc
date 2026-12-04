@@ -29,11 +29,25 @@ pub fn main(init: std.process.Init.Minimal) !void {
         printUsage(std.mem.span(raw_argv[0]));
     } else {
         std.debug.print("Unknown command: {s}\n", .{command});
+        printUsage(std.mem.span(raw_argv[0]));
+    }
+}
+
+/// True if the argument contains glob wildcard characters.
+fn hasGlobChars(s: []const u8) bool {
+    return std.mem.indexOfAny(u8, s, "*?[") != null;
+}
+
+/// Warn about unexpanded glob patterns (shell didn't expand them).
+fn warnIfGlob(path: []const u8) void {
+    if (hasGlobChars(path)) {
+        std.debug.print("hint: '{s}' looks like a glob pattern — zmc does not expand globs itself; let your shell do it (e.g. zmc dataflow src/*.zig or use find/xargs)\n", .{path});
     }
 }
 
 fn printUsage(program_name: []const u8) void {
     std.debug.print("Usage: {s} <command> <file>...\n", .{program_name});
+    std.debug.print("Note: <file> args are literal paths — glob expansion is done by your shell\n      (e.g. `{s} all src/*.zig`, or `find src -name '*.zig' | xargs {s} all`).\n", .{ program_name, program_name });
     std.debug.print("Commands:\n", .{});
     std.debug.print("  annotations <file>... Parse @move, @consumes, @borrows, @unsafe annotations\n", .{});
     std.debug.print("  check-docs <file>...  Check public declarations have documentation comments\n", .{});
@@ -43,17 +57,29 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  help                  Show this help\n", .{});
 }
 
+const MAX_FILE_SIZE = 64 * 1024 * 1024; // 64 MiB
+
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        std.debug.print("error: cannot open '{s}': {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
     defer file.close(io);
 
     var buffer: [4096]u8 = undefined;
     var file_reader = file.readerStreaming(io, &buffer);
-    return try file_reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+    return file_reader.interface.allocRemaining(allocator, .limited(MAX_FILE_SIZE)) catch |err| {
+        if (err == error.StreamTooLong) {
+            std.debug.print("error: file '{s}' exceeds {d} MiB limit\n", .{ path, MAX_FILE_SIZE / (1024 * 1024) });
+        } else {
+            std.debug.print("error: cannot read '{s}': {s}\n", .{ path, @errorName(err) });
+        }
+        return err;
+    };
 }
 
 fn runAnnotations(file_paths: []const [*:0]const u8) !void {
@@ -61,7 +87,10 @@ fn runAnnotations(file_paths: []const [*:0]const u8) !void {
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
         std.debug.print("\n--- {s} ---\n", .{path});
-        const content = try readFile(std.heap.page_allocator, path);
+        const content = readFile(std.heap.page_allocator, path) catch {
+            warnIfGlob(path);
+            continue;
+        };
         defer std.heap.page_allocator.free(content);
         const ann_list = annotations.parseAnnotations(content);
         std.debug.print("Found {d} annotations:\n", .{ann_list.len});
@@ -76,7 +105,10 @@ fn runCheckDocs(file_paths: []const [*:0]const u8) !void {
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
         std.debug.print("\n--- {s} ---\n", .{path});
-        const content = try readFile(std.heap.page_allocator, path);
+        const content = readFile(std.heap.page_allocator, path) catch {
+            warnIfGlob(path);
+            continue;
+        };
         defer std.heap.page_allocator.free(content);
         try check_docs.checkFile(content, path, std.heap.page_allocator);
     }
@@ -87,7 +119,10 @@ fn runDataflow(file_paths: []const [*:0]const u8) !void {
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
         std.debug.print("\n--- {s} ---\n", .{path});
-        const content = try readFile(std.heap.page_allocator, path);
+        const content = readFile(std.heap.page_allocator, path) catch {
+            warnIfGlob(path);
+            continue;
+        };
         defer std.heap.page_allocator.free(content);
         dataflow.analyzeDataFlow(content, std.heap.page_allocator);
     }
@@ -98,7 +133,10 @@ fn runBorrowck(file_paths: []const [*:0]const u8) !void {
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
         std.debug.print("\n--- {s} ---\n", .{path});
-        const content = try readFile(std.heap.page_allocator, path);
+        const content = readFile(std.heap.page_allocator, path) catch {
+            warnIfGlob(path);
+            continue;
+        };
         defer std.heap.page_allocator.free(content);
         runBorrowCheckFile(content, path);
     }
