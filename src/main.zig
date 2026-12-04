@@ -350,6 +350,23 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
     if (move_type != null or mode != .tagged) {
         var it = std.mem.splitScalar(u8, content, '\n');
         var line_no: usize = 0;
+        // Branch tracking: implement Rust-NLL-style path sensitivity.
+        // Heap-allocate: the snapshot mirrors the full tracker (large struct).
+        const branch = allocator.create(BranchSnapshot) catch {
+            std.debug.print("[borrowck] error: out of memory\n", .{});
+            return;
+        };
+        defer allocator.destroy(branch);
+        branch.* = BranchSnapshot{};
+        var if_consumed: [32][]const u8 = undefined;
+        var if_consumed_len: usize = 0;
+        var in_if = false;
+        var if_has_else = false;
+        var else_consumed: [32][]const u8 = undefined;
+        var else_consumed_len: usize = 0;
+        var in_else = false;
+        var block_depth: usize = 0;
+
         while (it.next()) |raw_line| : (line_no += 1) {
             // Strip line comments before analysis. IMPORTANT: we only ever
             // take slices of the stable `content` buffer here (never a
@@ -361,6 +378,52 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
             }
             const line = std.mem.trim(u8, code, " \t\r");
             if (line.len == 0) continue;
+
+            // --- control-flow branch tracking -------------------------------
+            if (std.mem.startsWith(u8, line, "if ") or std.mem.startsWith(u8, line, "if(")) {
+                branch.save(tracker);
+                if_consumed_len = 0;
+                in_if = true;
+                if_has_else = false;
+                block_depth = 1;
+                continue; // the `if (...)` condition is a read
+            }
+            if (in_if and !in_else and (std.mem.startsWith(u8, line, "else") or
+                std.mem.startsWith(u8, line, "} else")))
+            {
+                // Reaching `else` while the if-branch is open: the `}` before
+                // `else` closes the if-branch (depth back to 0) but the
+                // construct continues, so don't merge yet.
+                block_depth = 0;
+                if_has_else = true;
+                in_else = true;
+                else_consumed_len = 0;
+                // `} else {` also opens the else block.
+                if (std.mem.endsWith(u8, line, "{")) block_depth = 1;
+                continue;
+            }
+            if (line[0] == '{') {
+                if (in_if) block_depth += 1;
+                continue;
+            }
+            if (line[0] == '}') {
+                if (in_if) {
+                    block_depth -|= 1;
+                    if (block_depth == 0) {
+                        // End of the if/else construct: merge branch states.
+                        mergeBranch(
+                            tracker,
+                            branch,
+                            if_consumed[0..if_consumed_len],
+                            if_has_else,
+                            else_consumed[0..else_consumed_len],
+                        );
+                        in_if = false;
+                        in_else = false;
+                    }
+                }
+                continue;
+            }
 
             // Skip declaration / signature lines (fn params, pub decls,
             // imports, braces) — they don't move or consume anything.
@@ -462,7 +525,7 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                             // deferred-release receivers (handled separately).
                             if (!isIgnoredReceiver(receiver) and !isDeferred(deferred_count, &deferred, receiver)) {
                                 if (tracker.get(receiver)) |state| {
-                                    if (state.consumed) {
+                                    if (state.consumed and !state.conditional) {
                                         std.debug.print("[borrowck] error: {s}:{d}: double-consume of '{s}' via {s}() (already consumed)\n", .{ path, line_no + 1, receiver, consumer });
                                     }
                                 } else if (mode != .tagged) {
@@ -471,6 +534,18 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                                     tracker.add(receiver, line_no + 1, true);
                                 }
                                 tracker.set(receiver, true, consumer);
+                                // Record the consume for branch merging.
+                                if (in_if) {
+                                    if (in_else) {
+                                        if (else_consumed_len < else_consumed.len) {
+                                            else_consumed[else_consumed_len] = receiver;
+                                            else_consumed_len += 1;
+                                        }
+                                    } else if (if_consumed_len < if_consumed.len) {
+                                        if_consumed[if_consumed_len] = receiver;
+                                        if_consumed_len += 1;
+                                    }
+                                }
                             }
                         }
                         search = call_start;
@@ -533,7 +608,7 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                         !isConsumer(consumer_count, &consumers, method))
                     {
                         if (tracker.get(receiver)) |state| {
-                            if (state.consumed) {
+                            if (state.consumed and !state.conditional) {
                                 std.debug.print("[borrowck] error: {s}:{d}: use of moved/consumed value '{s}' in call to {s}()\n", .{ path, line_no + 1, receiver, method });
                             }
                         }
@@ -550,6 +625,102 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
     }
 
     borrowck.checkResourceLeaks(tracker);
+}
+
+/// A snapshot of the tracker state before entering a control-flow branch.
+/// Used to implement Rust-NLL-style path sensitivity: a consume on one
+/// branch without a matching `else` makes the value only *conditionally*
+/// released rather than definitely consumed.
+const BranchSnapshot = struct {
+    states: [1024]borrowck.VarState = undefined,
+    len: usize = 0,
+
+    fn save(self: *BranchSnapshot, tracker: *borrowck.StateTracker) void {
+        self.len = 0;
+        const n = @min(tracker.len, self.states.len);
+        for (tracker.states[0..n]) |s| {
+            self.states[self.len] = s;
+            self.len += 1;
+        }
+    }
+
+    /// Restore a variable to its pre-branch state (or remove it if it was
+    /// introduced inside the branch).
+    fn restore(self: *const BranchSnapshot, tracker: *borrowck.StateTracker, name: []const u8) void {
+        for (self.states[0..self.len]) |s| {
+            if (std.mem.eql(u8, s.name, name)) {
+                if (tracker.getPtr(name)) |p| p.* = s;
+                return;
+            }
+        }
+        // Not present before the branch: it was added inside; drop it.
+        tracker.remove(name);
+    }
+
+    fn had(self: *const BranchSnapshot, name: []const u8) bool {
+        for (self.states[0..self.len]) |s| {
+            if (std.mem.eql(u8, s.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+/// Merge branch states at the end of an `if`/`else` construct.
+///
+/// Rust NLL semantics: a value is only *definitely* consumed if it is
+/// consumed on ALL paths through the branch.
+///   - consumed in `if` AND in `else`  -> stays consumed (definite)
+///   - consumed in `if` but NO `else`  -> conditional (maybe-consumed):
+///     restore pre-branch state, then mark `conditional = true` so the
+///     final report downgrades it to a warning instead of a hard leak.
+///   - consumed in `if`/`else` asymmetrically -> restore + conditional.
+fn mergeBranch(
+    tracker: *borrowck.StateTracker,
+    branch: *const BranchSnapshot,
+    if_consumed: []const []const u8,
+    if_has_else: bool,
+    else_consumed: []const []const u8,
+) void {
+    for (if_consumed) |name| {
+        const also_in_else = blk: {
+            for (else_consumed) |e| {
+                if (std.mem.eql(u8, e, name)) break :blk true;
+            }
+            break :blk false;
+        };
+        if (if_has_else and also_in_else) {
+            // Consumed on both paths: definite consume — keep the consumed
+            // state but clear any `conditional` flag a previous merge set.
+            if (tracker.getPtr(name)) |p| {
+                p.consumed = true;
+                p.conditional = false;
+            }
+            continue;
+        }
+        // Conditional consume: restore pre-branch state, mark conditional.
+        branch.restore(tracker, name);
+        if (tracker.getPtr(name)) |p| {
+            p.consumed = true;
+            p.conditional = true;
+        }
+    }
+    // A value consumed ONLY in the `else` branch (not in `if`): also
+    // conditional (the `if` path leaves it alive).
+    for (else_consumed) |name| {
+        const also_in_if = blk: {
+            for (if_consumed) |i| {
+                if (std.mem.eql(u8, i, name)) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!also_in_if) {
+            branch.restore(tracker, name);
+            if (tracker.getPtr(name)) |p| {
+                p.consumed = true;
+                p.conditional = true;
+            }
+        }
+    }
 }
 
 /// True if `name` is a plain identifier (letters/digits/underscore, not

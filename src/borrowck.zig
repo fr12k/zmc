@@ -7,6 +7,10 @@ pub const VarState = struct {
     consumed: bool = false,
     moved_to: []const u8 = "",
     is_move: bool = false,
+    /// True when the value is released on SOME control-flow paths only
+    /// (e.g. inside an `if` branch without a matching `else`). Mirrors the
+    /// "maybe-uninitialized" dataflow result in Rust's NLL borrow checker.
+    conditional: bool = false,
 };
 
 /// Tracks variable states across lines (basic blocks)
@@ -34,6 +38,29 @@ pub const StateTracker = struct {
         return null;
     }
 
+    /// Mutable access to a variable's state (for branch join updates).
+    pub fn getPtr(self: *StateTracker, name: []const u8) ?*VarState {
+        for (self.states[0..self.len]) |*s| {
+            if (std.mem.eql(u8, s.name, name)) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /// Remove a variable from tracking (used when rolling back a
+    /// conditionally-added variable at the end of an `if`/`else` branch).
+    pub fn remove(self: *StateTracker, name: []const u8) void {
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            if (std.mem.eql(u8, self.states[i].name, name)) {
+                self.states[i] = self.states[self.len - 1];
+                self.len -= 1;
+                return;
+            }
+        }
+    }
+
     pub fn set(self: *StateTracker, name: []const u8, consumed: bool, moved_to: []const u8) void {
         for (self.states[0..self.len]) |*s| {
             if (std.mem.eql(u8, s.name, name)) {
@@ -58,11 +85,18 @@ pub const StateTracker = struct {
     }
 };
 
-/// Check that a @move variable is consumed before scope exit
+/// Check that a @move variable is consumed before scope exit.
+///
+/// Branch-aware results:
+///  * `is_move && !consumed`  -> hard leak error (never released on any path)
+///  * `is_move && conditional` -> warning: released only on some paths
+///    (mirrors Rust's maybe-uninitialized reaching the end of a CFG merge)
 pub fn checkResourceLeaks(tracker: *StateTracker) void {
     for (tracker.states[0..tracker.len]) |s| {
         if (s.is_move and !s.consumed) {
             std.debug.print("[borrowck] error: unconsumed @move value '{s}' leaks at end of scope (line {d})\n", .{ s.name, s.line });
+        } else if (s.is_move and s.consumed and s.conditional) {
+            std.debug.print("[borrowck] warning: '{s}' is released only on some control-flow paths (may leak on others)\n", .{s.name});
         }
     }
 }
