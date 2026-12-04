@@ -52,7 +52,9 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  annotations <file>... Parse @move, @consumes, @borrows, @unsafe annotations\n", .{});
     std.debug.print("  check-docs <file>...  Check public declarations have documentation comments\n", .{});
     std.debug.print("  dataflow <file>...    Analyze data flow (variable def/use tracking)\n", .{});
-    std.debug.print("  borrowck <file>...    Run borrow checker (default: strictly @move/@consumes tags)\n", .{});
+    std.debug.print("  borrowck <file>...    Run borrow checker (default: pessimistic)\n", .{});
+    std.debug.print("  borrowck --tagged <file>...\n", .{});
+    std.debug.print("                        Strictly @move/@consumes tags (silent on untagged code)\n", .{});
     std.debug.print("  borrowck --conventional <file>...\n", .{});
     std.debug.print("                        Also treat deinit/destroy/close/free as consuming (lazy tracking)\n", .{});
     std.debug.print("  borrowck --pessimistic <file>...\n", .{});
@@ -135,9 +137,15 @@ fn runDataflow(file_paths: []const [*:0]const u8) !void {
 
 fn runBorrowck(file_paths: []const [*:0]const u8) !void {
     std.debug.print("=== Borrow Checker ===\n", .{});
-    var mode: BorrowckMode = .tagged;
+    var mode: BorrowckMode = .pessimistic;
+    std.debug.print("(default mode: pessimistic — every var is owned; bare-var assignments move ownership)\n", .{});
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
+        if (std.mem.eql(u8, path, "--tagged")) {
+            mode = .tagged;
+            std.debug.print("(tagged mode: strictly @move/@consumes tags)\n", .{});
+            continue;
+        }
         if (std.mem.eql(u8, path, "--conventional")) {
             mode = .conventional;
             std.debug.print("(conventional mode: treating deinit/destroy/close/free as consuming)\n", .{});
