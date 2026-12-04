@@ -2,3 +2,4 @@
 main
 *.zig-cache/
 .containifyci/.containifyci
+zig-out/
