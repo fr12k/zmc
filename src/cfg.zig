@@ -116,7 +116,7 @@ pub const DataFlow = struct {
 
     /// Find a variable by name. Returns its index or null.
     pub fn findVar(self: *DataFlow, name: []const u8) ?usize {
-        for (self.vars[0..self.var_count]) |v, i| {
+        for (self.vars[0..self.var_count], 0..) |v, i| {
             if (std.mem.eql(u8, v.name, name)) {
                 return i;
             }

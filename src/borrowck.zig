@@ -15,7 +15,7 @@ pub const StateTracker = struct {
     len: usize = 0,
 
     pub fn init() !StateTracker {
-        var tracker = StateTracker{};
+        const tracker = StateTracker{};
         return tracker;
     }
 
@@ -35,7 +35,7 @@ pub const StateTracker = struct {
     }
 
     pub fn set(self: *StateTracker, name: []const u8, consumed: bool, moved_to: []const u8) void {
-        for (self.states[0..self.len]) |s| {
+        for (self.states[0..self.len]) |*s| {
             if (std.mem.eql(u8, s.name, name)) {
                 s.consumed = consumed;
                 s.moved_to = moved_to;
@@ -43,7 +43,7 @@ pub const StateTracker = struct {
             }
         }
     }
-}
+};
 
 /// Check that a @move variable is consumed before scope exit
 pub fn checkResourceLeaks(tracker: *StateTracker) void {
