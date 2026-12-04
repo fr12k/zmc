@@ -1,12 +1,11 @@
 const std = @import("std");
 
+/// True if the (trimmed) line is a documentation comment:
+/// `/// ...` or `/** ... */` — but not a plain `//` comment.
 pub fn hasDocComment(line: []const u8) bool {
-    var i: usize = 0;
-    while (i < line.len) {
-        if (line[i] == '/' and i + 1 < line.len and line[i + 1] == '/') return true;
-        if (i + 2 < line.len and line[i + 1] == '*' and line[i + 2] == '*') return true;
-        i += 1;
-    }
+    const t = trimLeft(line);
+    if (std.mem.startsWith(u8, t, "///")) return true;
+    if (std.mem.startsWith(u8, t, "/**")) return true;
     return false;
 }
 
@@ -23,28 +22,23 @@ fn isPublicDeclaration(line: []const u8) bool {
     return true;
 }
 
-fn parseLines(source: []const u8, lines: *[1024][]const u8) usize {
-    var line_count: usize = 0;
-    var start: usize = 0;
+/// Split `source` into lines using a caller-provided allocator.
+/// No fixed line cap — works on files of any size.
+fn parseLines(allocator: std.mem.Allocator, source: []const u8) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
 
-    var idx: usize = 0;
-    while (idx <= source.len) {
-        if (idx == source.len or source[idx] == '\n') {
-            if (line_count < lines.len) {
-                lines[line_count] = source[start..idx];
-            }
-            line_count += 1;
-            start = idx + 1;
-            if (idx == source.len) break;
-        }
-        idx += 1;
+    var it = std.mem.splitScalar(u8, source, '\n');
+    while (it.next()) |line| {
+        try list.append(allocator, line);
     }
-    return line_count;
+    return list.toOwnedSlice(allocator);
 }
 
-pub fn checkFile(source: []const u8, path: []const u8) !void {
-    var lines: [1024][]const u8 = undefined;
-    const line_count = parseLines(source, &lines);
+pub fn checkFile(source: []const u8, path: []const u8, allocator: std.mem.Allocator) !void {
+    const lines = try parseLines(allocator, source);
+    defer allocator.free(lines);
+    const line_count = lines.len;
     var line_idx: usize = 0;
 
     while (line_idx < line_count) {
@@ -60,9 +54,11 @@ pub fn checkFile(source: []const u8, path: []const u8) !void {
                     break;
                 }
                 const t = trimLeft(prev_line);
-                if (t.len > 0 and t[0] == 'p' and t[1] == 'u' and t[2] == 'b') {
-                    break;
-                }
+                // Stop at blank lines, plain comments, or another pub decl:
+                // only doc comments contiguous with the declaration count.
+                if (t.len == 0) break;
+                if (std.mem.startsWith(u8, t, "//")) break;
+                if (std.mem.startsWith(u8, t, "pub ")) break;
             }
             if (!has_doc) {
                 std.debug.print("{s}:{d}: public declaration missing documentation comment\n", .{ path, line_idx + 1 });
@@ -74,8 +70,8 @@ pub fn checkFile(source: []const u8, path: []const u8) !void {
 
 pub fn main() !void {
     const test_source = "/// @move Test\npub const NoDoc = 5;";
-    try checkFile(test_source, "test_source");
+    try checkFile(test_source, "test_source", std.heap.page_allocator);
 
     const good_source = "/// Test annotation\npub const Good = 5;";
-    try checkFile(good_source, "good_source");
+    try checkFile(good_source, "good_source", std.heap.page_allocator);
 }
