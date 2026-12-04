@@ -169,6 +169,77 @@ fn runAll(file_paths: []const [*:0]const u8) !void {
 /// `--conventional` mode (no @move/@consumes tags required).
 const CONVENTIONAL_CONSUMERS = [_][]const u8{ "deinit", "destroy", "close", "free" };
 
+/// Standard-library namespaces — method-style calls on these (e.g.
+/// `std.debug.print(...)`) are never treated as receiver method calls,
+/// so they can't be false-flagged as use-after-move / double-consume.
+const STD_NAMESPACES = [_][]const u8{ "std", "mem", "debug", "heap", "fs", "io", "math", "ascii", "fmt", "testing", "process", "posix", "os", "crypto", "zig", "builtin", "meta", "ArrayList", "HashMap", "AutoHashMap", "StringHashMap", "Allocator" };
+
+/// Discard targets that are never ownership values: `_`, `self`.
+fn isIgnoredReceiver(name: []const u8) bool {
+    if (name.len == 0) return true;
+    if (std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "self")) return true;
+    for (STD_NAMESPACES) |ns| {
+        if (std.mem.eql(u8, name, ns)) return true;
+    }
+    return false;
+}
+
+/// True if byte offset `pos` in `line` lies inside a string literal.
+/// Used to avoid treating quoted text like "x.deinit()" as real code
+/// WITHOUT copying the line (slices into `line` must stay stable).
+fn insideString(line: []const u8, pos: usize) bool {
+    var in_str = false;
+    var i: usize = 0;
+    while (i < pos) : (i += 1) {
+        if (line[i] == '"') {
+            if (in_str) {
+                in_str = false;
+            } else {
+                // Count preceding backslashes to handle escaped quotes.
+                var bs: usize = 0;
+                var j = i;
+                while (j > 0 and line[j - 1] == '\\') : (j -= 1) bs += 1;
+                if (bs % 2 == 0) in_str = true;
+            }
+        }
+    }
+    return in_str;
+}
+
+/// True if `line` (already comment- and string-stripped) is a
+/// declaration/function-signature line that should not be treated as
+/// executable code for ownership purposes.
+fn isDeclarationLine(line: []const u8) bool {
+    if (line.len == 0) return true;
+    if (std.mem.startsWith(u8, line, "pub ")) return true;
+    if (std.mem.startsWith(u8, line, "fn ")) return true;
+    if (std.mem.startsWith(u8, line, "test ")) return true;
+    if (std.mem.startsWith(u8, line, "extern ")) return true;
+    if (std.mem.startsWith(u8, line, "const ")) {
+        // `const std = @import(...)` etc. are declarations, but a plain
+        // `const y = x;` alias IS relevant — handled by the caller order.
+        if (std.mem.indexOf(u8, line, "@import") != null) return true;
+    }
+    // Single closing/opening braces and struct field lines.
+    if (std.mem.eql(u8, line, "};") or std.mem.eql(u8, line, "}") or
+        std.mem.eql(u8, line, "{")) return true;
+    return false;
+}
+
+/// If `line` starts with a control-flow keyword that wraps an expression
+/// (`if (`, `while (`, `for (`, `return`, `else if (`), return the
+/// expression part; otherwise null (meaning: not such a line).
+fn controlFlowExpr(line: []const u8) ?[]const u8 {
+    const prefixes = [_][]const u8{ "if", "while", "for", "return", "else", "switch", "defer" };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, line, p)) {
+            const rest = std.mem.trimStart(u8, line[p.len..], " \t");
+            if (rest.len > 0) return rest;
+        }
+    }
+    return null;
+}
+
 /// Borrow checker operating mode.
 pub const BorrowckMode = enum {
     /// Strictly tag-driven: only @move types are tracked. Silent on
@@ -246,11 +317,44 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
     defer allocator.destroy(tracker);
     tracker.* = borrowck.StateTracker.init() catch unreachable;
 
+    // Names released via `defer x.deinit();` etc. — collected FIRST so the
+    // main pass doesn't double-report the deferred release as a consume.
+    var deferred: [256][]const u8 = undefined;
+    var deferred_count: usize = 0;
+    {
+        var dit = std.mem.splitScalar(u8, content, '\n');
+        while (dit.next()) |raw| {
+            var code = raw;
+            if (std.mem.indexOf(u8, code, "//")) |cpos| code = code[0..cpos];
+            const line = std.mem.trim(u8, code, " \t\r");
+            if (!std.mem.startsWith(u8, line, "defer ")) continue;
+            const expr = std.mem.trim(u8, line[5..], " \t;");
+            const dot = std.mem.indexOfScalar(u8, expr, '.') orelse continue;
+            const name = std.mem.trim(u8, expr[0..dot], " \t");
+            var mend = dot + 1;
+            while (mend < expr.len and (std.ascii.isAlphanumeric(expr[mend]) or expr[mend] == '_')) : (mend += 1) {}
+            const method = expr[dot + 1 .. mend];
+            if (method.len == 0 or !isIdent(name) or isIgnoredReceiver(name)) continue;
+            if (isConsumer(consumer_count, &consumers, method) or
+                std.mem.eql(u8, method, "deinit") or std.mem.eql(u8, method, "destroy") or
+                std.mem.eql(u8, method, "close") or std.mem.eql(u8, method, "free"))
+            {
+                if (deferred_count < deferred.len) {
+                    deferred[deferred_count] = name;
+                    deferred_count += 1;
+                }
+            }
+        }
+    }
+
     if (move_type != null or mode != .tagged) {
         var it = std.mem.splitScalar(u8, content, '\n');
         var line_no: usize = 0;
         while (it.next()) |raw_line| : (line_no += 1) {
-            // Strip line comments before analysis.
+            // Strip line comments before analysis. IMPORTANT: we only ever
+            // take slices of the stable `content` buffer here (never a
+            // scratch copy) so variable-name slices stored in the tracker
+            // stay valid for the whole file.
             var code = raw_line;
             if (std.mem.indexOf(u8, code, "//")) |cpos| {
                 code = code[0..cpos];
@@ -258,12 +362,31 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
             const line = std.mem.trim(u8, code, " \t\r");
             if (line.len == 0) continue;
 
+            // Skip declaration / signature lines (fn params, pub decls,
+            // imports, braces) — they don't move or consume anything.
+            if (isDeclarationLine(line)) continue;
+
+            // `defer x.deinit();` lines are handled by the deferred-release
+            // pass; skip them here so they aren't double-counted.
+            if (std.mem.startsWith(u8, line, "defer ")) continue;
+
+            // Control-flow / jump lines (`if (...)`, `while (...)`,
+            // `for (...)`, `return ...`, `switch (...)`, `else ...`) wrap
+            // expressions — they don't declare or reassign anything, and
+            // their conditions are reads, not moves.
+            const cf = controlFlowExpr(line) != null and
+                !std.mem.startsWith(u8, line, "const ") and
+                !std.mem.startsWith(u8, line, "var ");
+
+            // `errdefer x.deinit();` is a release-on-error, NOT a consume.
+            const errdefer_line = std.mem.startsWith(u8, line, "errdefer ");
+
             // Instance definitions.
             if (std.mem.startsWith(u8, line, "var ")) {
                 const rest = line[4..];
                 const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
                 const name = rest[0..name_end];
-                if (name.len == 0) continue;
+                if (!isIdent(name)) continue;
                 if (mode == .pessimistic) {
                     // Pessimistic: `var` values are owned when they are
                     // resource-like (struct literals) or receive a consuming
@@ -271,6 +394,10 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                     // copyable, so tracking them would flood leak warnings.
                     if (isStructLiteralInit(line)) {
                         tracker.add(name, line_no + 1, true);
+                        // A struct-literal line is fully handled — skip the
+                        // consumer/use scans so `.id` fields or substrings
+                        // like `init` in `.id = ...` aren't misparsed.
+                        continue;
                     }
                 } else if (move_type) |mtype| {
                     if (isTypeInstance(line, mtype)) {
@@ -286,7 +413,12 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                 const kw_len: usize = if (std.mem.startsWith(u8, line, "const ")) 6 else 4;
                 const rest = line[kw_len..];
                 if (std.mem.indexOfScalar(u8, rest, '=')) |eq| {
-                    const name = std.mem.trim(u8, rest[0..eq], " \t");
+                    // Strip a possible type annotation: `const y: T = x;`.
+                    var name_part = std.mem.trim(u8, rest[0..eq], " \t");
+                    if (std.mem.indexOfScalar(u8, name_part, ':')) |colon| {
+                        name_part = std.mem.trim(u8, name_part[0..colon], " \t");
+                    }
+                    const name = name_part;
                     // Take the RHS up to the end of the statement.
                     var rhs = std.mem.trim(u8, rest[eq + 1 ..], " \t");
                     const stmt_end = std.mem.indexOfScalar(u8, rhs, ';') orelse rhs.len;
@@ -303,41 +435,52 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                             std.debug.print("[borrowck] error: {s}:{d}: move of already-consumed value '{s}'\n", .{ path, line_no + 1, rhs });
                         }
                         tracker.set(rhs, true, name);
-                        tracker.add(name, line_no + 1, true);
+                        if (isIdent(name) and !std.mem.eql(u8, name, rhs)) {
+                            tracker.add(name, line_no + 1, true);
+                        }
                     }
                 }
             }
 
             // Method calls: `<name>.<method>(...)`.
-            for (consumers[0..consumer_count]) |consumer| {
-                var search: usize = 0;
-                while (std.mem.indexOfPos(u8, line, search, consumer)) |mpos| {
-                    const call_start = mpos + consumer.len;
-                    if (call_start < line.len and line[call_start] == '(' and mpos > 0 and line[mpos - 1] == '.') {
-                        // Walk back over the receiver identifier.
-                        var rstart = mpos - 1;
-                        while (rstart > 0 and (std.ascii.isAlphanumeric(line[rstart - 1]) or line[rstart - 1] == '_')) : (rstart -= 1) {}
-                        const receiver = line[rstart .. mpos - 1];
-                        if (receiver.len > 0) {
-                            if (tracker.get(receiver)) |state| {
-                                if (state.consumed) {
-                                    std.debug.print("[borrowck] error: {s}:{d}: double-consume of '{s}' via {s}() (already consumed)\n", .{ path, line_no + 1, receiver, consumer });
-                                }
-                            } else if (mode != .tagged) {
-                                // Conventional/pessimistic: lazily track any
-                                // value that receives a destructor call.
-                                tracker.add(receiver, line_no + 1, true);
-                            }
-                            tracker.set(receiver, true, consumer);
+            if (!cf and !errdefer_line) {
+                for (consumers[0..consumer_count]) |consumer| {
+                    var search: usize = 0;
+                    while (std.mem.indexOfPos(u8, line, search, consumer)) |mpos| {
+                        const call_start = mpos + consumer.len;
+                        // Skip matches inside string literals.
+                        if (insideString(line, mpos)) {
+                            search = call_start;
+                            continue;
                         }
+                        if (call_start < line.len and line[call_start] == '(' and mpos > 0 and line[mpos - 1] == '.') {
+                            // Walk back over the receiver identifier.
+                            var rstart = mpos - 1;
+                            while (rstart > 0 and (std.ascii.isAlphanumeric(line[rstart - 1]) or line[rstart - 1] == '_')) : (rstart -= 1) {}
+                            const receiver = line[rstart .. mpos - 1];
+                            // Skip discards (`_`, `self`), std namespaces, and
+                            // deferred-release receivers (handled separately).
+                            if (!isIgnoredReceiver(receiver) and !isDeferred(deferred_count, &deferred, receiver)) {
+                                if (tracker.get(receiver)) |state| {
+                                    if (state.consumed) {
+                                        std.debug.print("[borrowck] error: {s}:{d}: double-consume of '{s}' via {s}() (already consumed)\n", .{ path, line_no + 1, receiver, consumer });
+                                    }
+                                } else if (mode != .tagged) {
+                                    // Conventional/pessimistic: lazily track any
+                                    // value that receives a destructor call.
+                                    tracker.add(receiver, line_no + 1, true);
+                                }
+                                tracker.set(receiver, true, consumer);
+                            }
+                        }
+                        search = call_start;
                     }
-                    search = call_start;
                 }
             }
 
             // Pessimistic: plain reassignment `x = <new value>;` revives a
             // variable (gives it a fresh, unconsumed definition). Not a use.
-            if (mode == .pessimistic and !std.mem.startsWith(u8, line, "var ") and
+            if (mode == .pessimistic and !cf and !std.mem.startsWith(u8, line, "var ") and
                 !std.mem.startsWith(u8, line, "const "))
             {
                 if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
@@ -368,9 +511,14 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
             }
 
             // Use-after-move: any other method call on a consumed value.
-            if (tracker.len > 0) {
+            if (tracker.len > 0 and !cf and !errdefer_line) {
                 var pos: usize = 0;
                 while (std.mem.indexOfScalarPos(u8, line, pos, '.')) |dot| {
+                    // Skip dots inside string literals.
+                    if (insideString(line, dot)) {
+                        pos = dot + 1;
+                        continue;
+                    }
                     // Receiver identifier before the dot.
                     var rstart = dot;
                     while (rstart > 0 and (std.ascii.isAlphanumeric(line[rstart - 1]) or line[rstart - 1] == '_')) : (rstart -= 1) {}
@@ -380,7 +528,10 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                     while (mend < line.len and (std.ascii.isAlphanumeric(line[mend]) or line[mend] == '_')) : (mend += 1) {}
                     const method = line[dot + 1 .. mend];
                     const is_call = mend < line.len and line[mend] == '(';
-                    if (receiver.len > 0 and method.len > 0 and is_call and !isConsumer(consumer_count, &consumers, method)) {
+                    if (receiver.len > 0 and method.len > 0 and is_call and
+                        !isIgnoredReceiver(receiver) and
+                        !isConsumer(consumer_count, &consumers, method))
+                    {
                         if (tracker.get(receiver)) |state| {
                             if (state.consumed) {
                                 std.debug.print("[borrowck] error: {s}:{d}: use of moved/consumed value '{s}' in call to {s}()\n", .{ path, line_no + 1, receiver, method });
@@ -393,7 +544,30 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
         }
     }
 
+    // Deferred releases count as consumption — not leaks.
+    for (deferred[0..deferred_count]) |name| {
+        tracker.set(name, true, "defer");
+    }
+
     borrowck.checkResourceLeaks(tracker);
+}
+
+/// True if `name` is a plain identifier (letters/digits/underscore, not
+/// starting with a digit) — used to validate parsed variable names.
+fn isIdent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+fn isDeferred(count: usize, deferred: *const [256][]const u8, name: []const u8) bool {
+    for (deferred[0..count]) |d| {
+        if (std.mem.eql(u8, d, name)) return true;
+    }
+    return false;
 }
 
 /// True if `line` initializes with a struct literal: `... = T{...}` or
