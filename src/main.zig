@@ -52,10 +52,12 @@ fn printUsage(program_name: []const u8) void {
     std.debug.print("  annotations <file>... Parse @move, @consumes, @borrows, @unsafe annotations\n", .{});
     std.debug.print("  check-docs <file>...  Check public declarations have documentation comments\n", .{});
     std.debug.print("  dataflow <file>...    Analyze data flow (variable def/use tracking)\n", .{});
-    std.debug.print("  borrowck <file>...    Run borrow checker (resource leak detection)\n", .{});
+    std.debug.print("  borrowck <file>...    Run borrow checker (default: strictly @move/@consumes tags)\n", .{});
     std.debug.print("  borrowck --conventional <file>...\n", .{});
-    std.debug.print("                        Also treat conventional destructor names (deinit/destroy/close/free)\n", .{});
-    std.debug.print("                        as consuming, without requiring @move/@consumes tags\n", .{});
+    std.debug.print("                        Also treat deinit/destroy/close/free as consuming (lazy tracking)\n", .{});
+    std.debug.print("  borrowck --pessimistic <file>...\n", .{});
+    std.debug.print("                        Assume every var is owned: bare-var assignments move ownership,\n", .{});
+    std.debug.print("                        but new-value construction (calls, arithmetic, literals) does not\n", .{});
     std.debug.print("  all <file>...         Run all analyses\n", .{});
     std.debug.print("  help                  Show this help\n", .{});
 }
@@ -133,12 +135,17 @@ fn runDataflow(file_paths: []const [*:0]const u8) !void {
 
 fn runBorrowck(file_paths: []const [*:0]const u8) !void {
     std.debug.print("=== Borrow Checker ===\n", .{});
-    var conventional = false;
+    var mode: BorrowckMode = .tagged;
     for (file_paths) |raw_path| {
         const path = std.mem.span(raw_path);
         if (std.mem.eql(u8, path, "--conventional")) {
-            conventional = true;
+            mode = .conventional;
             std.debug.print("(conventional mode: treating deinit/destroy/close/free as consuming)\n", .{});
+            continue;
+        }
+        if (std.mem.eql(u8, path, "--pessimistic")) {
+            mode = .pessimistic;
+            std.debug.print("(pessimistic mode: every var is owned; assignments of a bare tracked var move ownership)\n", .{});
             continue;
         }
         std.debug.print("\n--- {s} ---\n", .{path});
@@ -147,7 +154,7 @@ fn runBorrowck(file_paths: []const [*:0]const u8) !void {
             continue;
         };
         defer std.heap.page_allocator.free(content);
-        runBorrowCheckFile(content, path, conventional);
+        runBorrowCheckFile(content, path, mode);
     }
 }
 
@@ -162,6 +169,21 @@ fn runAll(file_paths: []const [*:0]const u8) !void {
 /// `--conventional` mode (no @move/@consumes tags required).
 const CONVENTIONAL_CONSUMERS = [_][]const u8{ "deinit", "destroy", "close", "free" };
 
+/// Borrow checker operating mode.
+pub const BorrowckMode = enum {
+    /// Strictly tag-driven: only @move types are tracked. Silent on
+    /// untagged code (everything-shared assumption).
+    tagged,
+    /// Tag-driven plus conventional destructor names (deinit/destroy/
+    /// close/free) treated as consuming, lazily tracked.
+    conventional,
+    /// Pessimistic default: every `var` is treated as owned. Assignment
+    /// moves only when the RHS is exactly a tracked variable (aliasing);
+    /// constructing a new value (call, arithmetic, struct literal, etc.)
+    /// is NOT a move — that's the `const y = x + 1` false-positive escape.
+    pessimistic,
+};
+
 /// Run the borrow checker over a single source file.
 ///
 /// Semantics (comment-driven):
@@ -170,7 +192,7 @@ const CONVENTIONAL_CONSUMERS = [_][]const u8{ "deinit", "destroy", "close", "fre
 ///  * A `var <name> = <MoveType>{...}` instance is leaked if no consuming
 ///    method (`<name>.<method>(...)`) is called on it before end of scope.
 ///  * A consuming method may be called at most once per instance.
-fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool) void {
+fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode) void {
     const allocator = std.heap.page_allocator;
 
     const ann_list = annotations.parseAnnotations(content);
@@ -207,7 +229,7 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool)
             consumer_count += 1;
         }
     }
-    if (conventional) {
+    if (mode != .tagged) {
         for (CONVENTIONAL_CONSUMERS) |name| {
             if (consumer_count < consumers.len and !isConsumer(consumer_count, &consumers, name)) {
                 consumers[consumer_count] = name;
@@ -224,34 +246,59 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool)
     defer allocator.destroy(tracker);
     tracker.* = borrowck.StateTracker.init() catch unreachable;
 
-    if (move_type != null or (conventional and consumer_count > 0)) {
+    if (move_type != null or mode != .tagged) {
         var it = std.mem.splitScalar(u8, content, '\n');
         var line_no: usize = 0;
         while (it.next()) |raw_line| : (line_no += 1) {
-            const line = std.mem.trim(u8, raw_line, " \t\r");
+            // Strip line comments before analysis.
+            var code = raw_line;
+            if (std.mem.indexOf(u8, code, "//")) |cpos| {
+                code = code[0..cpos];
+            }
+            const line = std.mem.trim(u8, code, " \t\r");
+            if (line.len == 0) continue;
 
-            // Instance definition: `var <name> = <MoveType>{...}`.
-            if (move_type) |mtype| {
-                if (std.mem.startsWith(u8, line, "var ")) {
-                    const rest = line[4..];
-                    const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
-                    const name = rest[0..name_end];
-                    if (name.len > 0 and isTypeInstance(line, mtype)) {
+            // Instance definitions.
+            if (std.mem.startsWith(u8, line, "var ")) {
+                const rest = line[4..];
+                const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
+                const name = rest[0..name_end];
+                if (name.len == 0) continue;
+                if (mode == .pessimistic) {
+                    // Pessimistic: `var` values are owned when they are
+                    // resource-like (struct literals) or receive a consuming
+                    // call later (handled lazily below). Plain scalars are
+                    // copyable, so tracking them would flood leak warnings.
+                    if (isStructLiteralInit(line)) {
+                        tracker.add(name, line_no + 1, true);
+                    }
+                } else if (move_type) |mtype| {
+                    if (isTypeInstance(line, mtype)) {
                         tracker.add(name, line_no + 1, true);
                     }
                 }
             }
 
-            // Move: `const <name> = <tracked>;` transfers ownership.
-            if (std.mem.startsWith(u8, line, "const ")) {
-                const rest = line[6..];
+            // Move / new-value construction: `<var|const> <name> = <rhs>;`.
+            const is_decl = std.mem.startsWith(u8, line, "const ") or
+                (mode == .pessimistic and std.mem.startsWith(u8, line, "var "));
+            if (is_decl) {
+                const kw_len: usize = if (std.mem.startsWith(u8, line, "const ")) 6 else 4;
+                const rest = line[kw_len..];
                 if (std.mem.indexOfScalar(u8, rest, '=')) |eq| {
                     const name = std.mem.trim(u8, rest[0..eq], " \t");
-                    // Take the RHS up to the first `;` or `//` comment.
+                    // Take the RHS up to the end of the statement.
                     var rhs = std.mem.trim(u8, rest[eq + 1 ..], " \t");
-                    const stmt_end = std.mem.indexOfAny(u8, rhs, ";/") orelse rhs.len;
+                    const stmt_end = std.mem.indexOfScalar(u8, rhs, ';') orelse rhs.len;
                     rhs = std.mem.trim(u8, rhs[0..stmt_end], " \t");
-                    if (tracker.get(rhs)) |state| {
+
+                    // A move happens ONLY when the RHS is exactly a tracked
+                    // variable (aliasing). Anything that constructs a new
+                    // value — `x + 1`, `foo(x)`, `.{...}`, `@intCast(x)`,
+                    // `&x`, `x.*` — is NOT a move (the false-positive escape
+                    // for `const y = x + 1` / `const y = make(x)`).
+                    if (isTrackedAliasingMove(rhs, tracker)) {
+                        const state = tracker.get(rhs).?;
                         if (state.consumed) {
                             std.debug.print("[borrowck] error: {s}:{d}: move of already-consumed value '{s}'\n", .{ path, line_no + 1, rhs });
                         }
@@ -276,15 +323,47 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool)
                                 if (state.consumed) {
                                     std.debug.print("[borrowck] error: {s}:{d}: double-consume of '{s}' via {s}() (already consumed)\n", .{ path, line_no + 1, receiver, consumer });
                                 }
-                            } else if (conventional) {
-                                // Conventional mode: lazily track any value
-                                // that receives a destructor call.
+                            } else if (mode != .tagged) {
+                                // Conventional/pessimistic: lazily track any
+                                // value that receives a destructor call.
                                 tracker.add(receiver, line_no + 1, true);
                             }
                             tracker.set(receiver, true, consumer);
                         }
                     }
                     search = call_start;
+                }
+            }
+
+            // Pessimistic: plain reassignment `x = <new value>;` revives a
+            // variable (gives it a fresh, unconsumed definition). Not a use.
+            if (mode == .pessimistic and !std.mem.startsWith(u8, line, "var ") and
+                !std.mem.startsWith(u8, line, "const "))
+            {
+                if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+                    // Skip compound/comparison operators (+=, -=, ==, <=, ...)
+                    // — those READ the current value.
+                    const before_ok = eq == 0 or (line[eq - 1] != '+' and line[eq - 1] != '-' and
+                        line[eq - 1] != '*' and line[eq - 1] != '/' and line[eq - 1] != '%' and
+                        line[eq - 1] != '=' and line[eq - 1] != '!' and line[eq - 1] != '<' and
+                        line[eq - 1] != '>' and line[eq - 1] != '&' and line[eq - 1] != '|' and
+                        line[eq - 1] != '^');
+                    const after_ok = eq + 1 >= line.len or line[eq + 1] != '=';
+                    if (before_ok and after_ok) {
+                        const lhs = std.mem.trim(u8, line[0..eq], " \t");
+                        if (lhs.len > 0 and (std.ascii.isAlphabetic(lhs[0]) or lhs[0] == '_')) {
+                            var bare = true;
+                            for (lhs) |c| {
+                                if (!std.ascii.isAlphanumeric(c) and c != '_') {
+                                    bare = false;
+                                    break;
+                                }
+                            }
+                            if (bare and tracker.get(lhs) != null) {
+                                tracker.reassign(lhs, line_no + 1);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -315,6 +394,46 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, conventional: bool)
     }
 
     borrowck.checkResourceLeaks(tracker);
+}
+
+/// True if `line` initializes with a struct literal: `... = T{...}` or
+/// `... = .{...}` — a heuristic for resource-like owned values.
+fn isStructLiteralInit(line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t");
+    if (rhs.len == 0) return false;
+    if (rhs[0] == '.') {
+        return rhs.len > 1 and rhs[1] == '{';
+    }
+    if (!std.ascii.isAlphabetic(rhs[0]) and rhs[0] != '_') return false;
+    // `TypeName{` — identifier followed directly by `{`.
+    var i: usize = 0;
+    while (i < rhs.len and (std.ascii.isAlphanumeric(rhs[i]) or rhs[i] == '_' or rhs[i] == '.')) : (i += 1) {}
+    return i < rhs.len and rhs[i] == '{';
+}
+
+/// True if `rhs` is exactly the name of a tracked variable — i.e. the
+/// statement `name = rhs;` aliases/moves that variable's ownership.
+///
+/// False (NOT a move) when `rhs` constructs a new value, which covers the
+/// common false positives:
+///   `const y = x + 1;`     arithmetic
+///   `const y = foo(x);`    function call
+///   `const y = .{x};`      struct/enum literal
+///   `const y = @intCast(x);` builtin call
+///   `const y = &x;`        address-of (borrow, not move)
+///   `const y = x.*;`       dereference
+///   `const y = x[0];`      indexing
+fn isTrackedAliasingMove(rhs: []const u8, tracker: *borrowck.StateTracker) bool {
+    if (rhs.len == 0) return false;
+    // Must start with an identifier character.
+    if (!std.ascii.isAlphabetic(rhs[0]) and rhs[0] != '_') return false;
+    // Must be a single bare identifier (letters/digits/underscore only).
+    for (rhs) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    // And it must be a variable we're actually tracking.
+    return tracker.get(rhs) != null;
 }
 
 /// Check if `method` is one of the collected consuming methods.

@@ -43,6 +43,19 @@ pub const StateTracker = struct {
             }
         }
     }
+
+    /// Reassign a variable: clears consumed state and any move target,
+    /// giving it a fresh definition at `line`.
+    pub fn reassign(self: *StateTracker, name: []const u8, line: usize) void {
+        for (self.states[0..self.len]) |*s| {
+            if (std.mem.eql(u8, s.name, name)) {
+                s.consumed = false;
+                s.moved_to = "";
+                s.line = line;
+                break;
+            }
+        }
+    }
 };
 
 /// Check that a @move variable is consumed before scope exit
