@@ -11,7 +11,7 @@ const DataFlow = cfg.DataFlow;
 /// providing a foundation for data flow analysis and
 /// detecting use-after-move / double-consumption issues.
 pub fn analyzeDataFlow(content: []const u8, allocator: std.mem.Allocator) void {
-    const max_lines = 1024;
+    const max_lines = 65536;
     const lines = allocator.alloc([]const u8, max_lines) catch {
         std.debug.print("[dataflow] error: out of memory\n", .{});
         return;
@@ -25,6 +25,9 @@ pub fn analyzeDataFlow(content: []const u8, allocator: std.mem.Allocator) void {
             lines[line_count] = line;
         }
         line_count += 1;
+    }
+    if (line_count > lines.len) {
+        std.debug.print("[dataflow] warning: file exceeds {d} lines, analyzing first {d} only\n", .{ max_lines, max_lines });
     }
     const stored = @min(line_count, lines.len);
 

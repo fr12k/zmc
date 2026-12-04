@@ -17,6 +17,10 @@ pub const Kind = enum {
 /// Fixed-size annotation list (max 64 annotations)
 pub const MAX_ANNOTS = 64;
 
+/// Maximum number of lines parsed per file. Longer files are truncated
+/// and `parseAnnotations` reports the truncation on stderr.
+pub const MAX_LINES = 65536;
+
 pub const AnnotList = struct {
     items: [MAX_ANNOTS]Annot,
     len: usize,
@@ -44,7 +48,7 @@ pub const AnnotList = struct {
 pub fn parseAnnotations(content: []const u8) AnnotList {
     var result = AnnotList.init();
 
-    var lines: [1024][]const u8 = undefined;
+    var lines: [MAX_LINES][]const u8 = undefined;
     var line_count: usize = 0;
 
     var it = std.mem.splitScalar(u8, content, '\n');
@@ -53,6 +57,9 @@ pub fn parseAnnotations(content: []const u8) AnnotList {
             lines[line_count] = line;
         }
         line_count += 1;
+    }
+    if (line_count > lines.len) {
+        std.debug.print("[annotations] warning: file exceeds {d} lines, parsing first {d} only\n", .{ MAX_LINES, MAX_LINES });
     }
 
     var line_idx: usize = 0;

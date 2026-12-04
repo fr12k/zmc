@@ -78,7 +78,7 @@ fn runCheckDocs(file_paths: []const [*:0]const u8) !void {
         std.debug.print("\n--- {s} ---\n", .{path});
         const content = try readFile(std.heap.page_allocator, path);
         defer std.heap.page_allocator.free(content);
-        try check_docs.checkFile(content, path);
+        try check_docs.checkFile(content, path, std.heap.page_allocator);
     }
 }
 
