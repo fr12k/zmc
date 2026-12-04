@@ -3,3 +3,4 @@ main
 *.zig-cache/
 .containifyci/.containifyci
 zig-out/
+check_docs
