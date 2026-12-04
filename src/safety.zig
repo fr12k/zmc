@@ -33,12 +33,24 @@ pub const Finding = struct {
     };
 };
 
-/// Run all safety checks over a file's source. Findings are printed in the
-/// same `[safety] <file>:<line>: ...` format the other checkers use.
-pub fn checkFile(content: []const u8, path: []const u8) void {
+/// Which checks to run. The ERROR checks (use-after-free, double-free) are
+/// always on — they are high-signal. The WARNING checks (defer-in-loop,
+/// force-unwrap) are style/lint-level and fire on idiomatic code, so they
+/// are opt-in to keep the default output actionable.
+pub const Options = struct {
+    /// defer/errdefer inside a loop body (often intentional batch cleanup).
+    defer_in_loop: bool = false,
+    /// catch/orelse unreachable — panics like Rust's .unwrap() (a style lint).
+    force_unwrap: bool = false,
+};
+
+/// Run safety checks over a file's source. Error checks (UAF/double-free)
+/// always run; warning checks are opt-in via `opts`. Findings are printed in
+/// the same `[safety] <file>:<line>: ...` format the other checkers use.
+pub fn checkFile(content: []const u8, path: []const u8, opts: Options) void {
     checkUseAfterFree(content, path);
-    checkDeferInLoop(content, path);
-    checkForceUnwrap(content, path);
+    if (opts.defer_in_loop) checkDeferInLoop(content, path);
+    if (opts.force_unwrap) checkForceUnwrap(content, path);
 }
 
 // ─── helpers ───────────────────────────────────────────────────────────────
@@ -101,11 +113,24 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
     var freed_line: [MAX]usize = undefined;
     var freed_depth: [MAX]i32 = undefined;
     var len: usize = 0;
+    // Contents-freed set (via `x.deinit()`): separate from storage-freed so the
+    // `deinit(); destroy();` teardown pair isn't a double-free. A later plain
+    // use of a deinit'd value still flags as use-after-free (contents gone).
+    var deinited: [MAX][]const u8 = undefined;
+    var deinited_line: [MAX]usize = undefined;
+    var deinited_depth: [MAX]i32 = undefined;
+    var deinited_len: usize = 0;
     var defer_block: i32 = -1;
     var depth: i32 = 0; // brace depth of normal (non-defer) code
     var block_diverges: [64]bool = undefined;
     for (&block_diverges) |*b| b.* = false;
     var in_test = false;
+    // Loop tracking: a name DECLARED inside a loop body is a fresh binding each
+    // iteration, so freed state for it must not carry across the loop boundary
+    // (the `const connection = ...; connection.destroy()` per-iteration idiom).
+    var loop_depth: i32 = -1; // brace depth of the innermost open loop, -1 = none
+    var loop_decls: [128][]const u8 = undefined; // names declared in the current loop
+    var loop_decls_len: usize = 0;
 
     var it = std.mem.splitScalar(u8, content, '\n');
     var line_no: usize = 0;
@@ -118,6 +143,7 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
             std.mem.startsWith(u8, line, "test "))
         {
             len = 0;
+            deinited_len = 0;
             defer_block = -1;
             depth = 0;
             // Test bodies intentionally use values after close()/deinit to assert
@@ -128,6 +154,16 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
             continue;
         }
         if (in_test) continue;
+
+        // Open a loop when we see `for (...) {` / `while (...) {`. Record its brace
+        // depth so we can clear per-iteration declarations when it closes.
+        const opens_loop = (std.mem.startsWith(u8, line, "for ") or std.mem.startsWith(u8, line, "for(") or
+            std.mem.startsWith(u8, line, "while ") or std.mem.startsWith(u8, line, "while(")) and
+            std.mem.indexOfScalar(u8, line, '{') != null;
+        if (opens_loop and loop_depth < 0) {
+            loop_depth = depth;
+            loop_decls_len = 0;
+        }
 
         // Track `defer {` / `errdefer {` BLOCKS: their body lines schedule frees at
         // scope exit, so lines inside a defer block must NOT record frees or count
@@ -185,32 +221,79 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
                         // FIELD, not `self` — recording `self` as freed is the classic FP.
                         const arg = firstArg(scan, mend);
                         if (isIdent(arg)) recordFree(&freed, &freed_line, &freed_depth, &len, arg, line_no + 1, depth, path, MAX);
-                    } else if (std.mem.eql(u8, method, "deinit") or std.mem.eql(u8, method, "destroy") or
-                        std.mem.eql(u8, method, "close"))
-                    {
-                        // name.deinit() — the receiver is the freed value (unless allocator).
-                        // Skip `self` (method receiver) and field receivers — `self.x.deinit()`
-                        // frees the field, and a `deinit` method freeing its own `self` is normal.
+                    } else if (std.mem.eql(u8, method, "deinit")) {
+                        // `x.deinit()` frees x's CONTENTS, not x's storage. It is the
+                        // canonical first half of the teardown pair `x.deinit();
+                        // alloc.destroy(x);` — so it must NOT count as consuming x's
+                        // storage (a later `destroy(x)`/`free(x)` completes teardown,
+                        // it is not a double-free). Record it in the separate
+                        // contents-freed set so a later plain *use* of x still flags
+                        // but a later destroy/free does not.
                         if (isIdent(recv) and !isAllocator(recv) and !std.mem.eql(u8, recv, "self"))
+                            recordDeinit(&deinited, &deinited_line, &deinited_depth, &deinited_len, recv, line_no + 1, depth, path, MAX);
+                    } else if (std.mem.eql(u8, method, "destroy") or std.mem.eql(u8, method, "close")) {
+                        // `x.destroy()` / `x.close()` — frees x's STORAGE. A prior
+                        // `x.deinit()` is the legitimate first half of teardown, so
+                        // clear it before recording the storage free (otherwise the
+                        // pair reads as a double-free).
+                        if (isIdent(recv) and !isAllocator(recv) and !std.mem.eql(u8, recv, "self")) {
+                            clearDeinit(&deinited, &deinited_line, &deinited_depth, &deinited_len, recv);
                             recordFree(&freed, &freed_line, &freed_depth, &len, recv, line_no + 1, depth, path, MAX);
+                        }
                     }
                 }
                 scan = scan[@max(mend, dot + 1)..];
             }
         }
 
-        // 2) Reassignment revives: `name = ...` gives a fresh definition.
-        //    A bare `name = <new>` after a free is NOT use-after-free.
+        // 2) Rebinding revives: `name = ...`, `var name = ...`, and
+        //    `const name = ...` all give `name` a FRESH definition/binding, so a
+        //    free of an earlier same-named value no longer applies. This covers
+        //    loop-scoped shadowing (`const connection = ...` each iteration) and
+        //    switch-arm locals (`var r = e.result; r.deinit()` then a later arm
+        //    re-binding `=> |r|`).
         var revived: [MAX]bool = undefined;
         var ri: usize = 0;
         while (ri < len) : (ri += 1) revived[ri] = false;
         if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
-            const lhs = std.mem.trim(u8, line[0..eq], " \t");
+            var lhs = std.mem.trim(u8, line[0..eq], " \t");
+            // Strip a leading `var `/`const ` so declarations revive too.
+            if (std.mem.startsWith(u8, lhs, "var ")) lhs = std.mem.trim(u8, lhs[4..], " \t");
+            if (std.mem.startsWith(u8, lhs, "const ")) lhs = std.mem.trim(u8, lhs[6..], " \t");
+            // Strip a type annotation: `const connection: *Connection = ...`.
+            if (std.mem.indexOfScalar(u8, lhs, ':')) |colon| lhs = std.mem.trim(u8, lhs[0..colon], " \t");
             const base = if (std.mem.indexOfScalar(u8, lhs, '.')) |d| lhs[0..d] else lhs;
-            if (isIdent(base) and !isDeclKeyword(line)) {
+            if (isIdent(base)) {
                 ri = 0;
                 while (ri < len) : (ri += 1) {
                     if (std.mem.eql(u8, freed[ri], base)) revived[ri] = true;
+                }
+                // Rebinding also clears any contents-freed (deinit) state.
+                clearDeinit(&deinited, &deinited_line, &deinited_depth, &deinited_len, base);
+                // A declaration inside a loop body is a fresh binding each
+                // iteration — record it so the loop-close clears its freed state.
+                const is_decl = std.mem.startsWith(u8, line, "var ") or std.mem.startsWith(u8, line, "const ");
+                if (is_decl and loop_depth >= 0 and loop_decls_len < loop_decls.len) {
+                    loop_decls[loop_decls_len] = base;
+                    loop_decls_len += 1;
+                }
+            }
+        }
+        // Payload-capture rebind: `.case => |name| {` or `if (x) |name| {` introduces
+        // a FRESH `name` binding, clearing any freed state from an earlier scope/arm.
+        if (std.mem.indexOf(u8, line, "=> |") != null or std.mem.indexOf(u8, line, ") |") != null) {
+            if (std.mem.lastIndexOfScalar(u8, line, '|')) |bar| {
+                var name_end = bar;
+                while (name_end > 0 and (std.ascii.isAlphanumeric(line[name_end - 1]) or line[name_end - 1] == '_')) : (name_end -= 1) {}
+                // walk back to the opening `|`
+                if (name_end > 0 and line[name_end - 1] == '|') {
+                    const cap = line[name_end..bar];
+                    if (isIdent(cap)) {
+                        ri = 0;
+                        while (ri < len) : (ri += 1) {
+                            if (std.mem.eql(u8, freed[ri], cap)) revived[ri] = true;
+                        }
+                    }
                 }
             }
         }
@@ -245,9 +328,12 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
         }
 
         // Apply revivals AFTER the use check so `x = x.field` (self-use) still flags.
+        // Rebinding clears BOTH the storage-freed and contents-freed state.
         ri = 0;
         while (ri < len) : (ri += 1) {
             if (revived[ri]) {
+                const name = freed[ri];
+                clearDeinit(&deinited, &deinited_line, &deinited_depth, &deinited_len, name);
                 // drop from freed set (swap-remove)
                 freed[ri] = freed[len - 1];
                 freed_line[ri] = freed_line[len - 1];
@@ -270,17 +356,27 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
         }
         if (std.mem.indexOfScalar(u8, line, '}') != null) {
             // This line closes one or more blocks. If the innermost closed block
-            // diverged, discard frees recorded inside it (error-path frees).
-            var wi: usize = 0;
-            while (wi < len) {
-                if (freed_depth[wi] >= depth and depth >= 0 and depth < 64 and
-                    block_diverges[@intCast(depth)])
-                {
-                    freed[wi] = freed[len - 1];
-                    freed_line[wi] = freed_line[len - 1];
-                    freed_depth[wi] = freed_depth[len - 1];
-                    len -= 1;
-                } else wi += 1;
+            // diverged, discard frees/deinits recorded inside it (error-path frees
+            // on mutually-exclusive branches, e.g. `catch { ev.deinit(); return; }`).
+            if (depth >= 0 and depth < 64 and block_diverges[@intCast(depth)]) {
+                var wi: usize = 0;
+                while (wi < len) {
+                    if (freed_depth[wi] >= depth) {
+                        freed[wi] = freed[len - 1];
+                        freed_line[wi] = freed_line[len - 1];
+                        freed_depth[wi] = freed_depth[len - 1];
+                        len -= 1;
+                    } else wi += 1;
+                }
+                var di: usize = 0;
+                while (di < deinited_len) {
+                    if (deinited_depth[di] >= depth) {
+                        deinited[di] = deinited[deinited_len - 1];
+                        deinited_line[di] = deinited_line[deinited_len - 1];
+                        deinited_depth[di] = deinited_depth[deinited_len - 1];
+                        deinited_len -= 1;
+                    } else di += 1;
+                }
             }
             // Reset the diverge flag for the depth being closed.
             if (depth >= 0 and depth < 64) block_diverges[@intCast(depth)] = false;
@@ -288,6 +384,35 @@ fn checkUseAfterFree(content: []const u8, path: []const u8) void {
         for (line) |c| {
             if (c == '{') depth += 1;
             if (c == '}') depth -= 1;
+        }
+
+        // Loop close: when the innermost open loop's block closes, drop freed
+        // state for names DECLARED inside it — they are fresh bindings each
+        // iteration, so a free in one iteration must not poison the next
+        // (the `const connection = ...; connection.destroy()` loop idiom).
+        if (loop_depth >= 0 and depth < loop_depth) {
+            for (loop_decls[0..loop_decls_len]) |decl| {
+                var wi: usize = 0;
+                while (wi < len) {
+                    if (std.mem.eql(u8, freed[wi], decl)) {
+                        freed[wi] = freed[len - 1];
+                        freed_line[wi] = freed_line[len - 1];
+                        freed_depth[wi] = freed_depth[len - 1];
+                        len -= 1;
+                    } else wi += 1;
+                }
+                var di: usize = 0;
+                while (di < deinited_len) {
+                    if (std.mem.eql(u8, deinited[di], decl)) {
+                        deinited[di] = deinited[deinited_len - 1];
+                        deinited_line[di] = deinited_line[deinited_len - 1];
+                        deinited_depth[di] = deinited_depth[deinited_len - 1];
+                        deinited_len -= 1;
+                    } else di += 1;
+                }
+            }
+            loop_depth = -1;
+            loop_decls_len = 0;
         }
     }
 }
@@ -318,17 +443,72 @@ fn recordFree(
     }
 }
 
+/// Record a contents-free via `x.deinit()` (storage stays valid for `destroy`).
+/// A SECOND `x.deinit()` on the same value frees its contents twice — that IS a
+/// double-free (only the `deinit(); destroy();` pair across DIFFERENT operations
+/// is legitimate).
+fn recordDeinit(
+    deinited: *[512][]const u8,
+    deinited_line: *[512]usize,
+    deinited_depth: *[512]i32,
+    len: *usize,
+    name: []const u8,
+    line: usize,
+    depth: i32,
+    path: []const u8,
+    max: usize,
+) void {
+    var i: usize = 0;
+    while (i < len.*) : (i += 1) {
+        if (std.mem.eql(u8, deinited[i], name)) {
+            std.debug.print("[safety] {s}:{d}: double-free of '{s}' (already freed via deinit at line {d})\n", .{ path, line, name, deinited_line[i] });
+            return;
+        }
+    }
+    if (len.* < max) {
+        deinited[len.*] = name;
+        deinited_line[len.*] = line;
+        deinited_depth[len.*] = depth;
+        len.* += 1;
+    }
+}
+
+/// Clear a name from the contents-freed set (used on rebinding, and when the
+/// canonical `deinit(); destroy();` pair completes teardown via destroy/free).
+fn clearDeinit(
+    deinited: *[512][]const u8,
+    deinited_line: *[512]usize,
+    deinited_depth: *[512]i32,
+    len: *usize,
+    name: []const u8,
+) void {
+    var i: usize = 0;
+    while (i < len.*) : (i += 1) {
+        if (std.mem.eql(u8, deinited[i], name)) {
+            deinited[i] = deinited[len.* - 1];
+            deinited_line[i] = deinited_line[len.* - 1];
+            deinited_depth[i] = deinited_depth[len.* - 1];
+            len.* -= 1;
+            return;
+        }
+    }
+}
+
 /// True if `name` is used on `line` in a way that reads it (receiver call or
 /// call argument), excluding the freeing expression at its own `freed_line`.
 fn usedAfterLine(line: []const u8, name: []const u8, freed_line: usize, cur_line: usize) bool {
     if (cur_line == freed_line) return false; // the free statement itself
     // receiver use: `name.method(`
     var scan = line;
+    var base_off: usize = 0; // offset of `scan` within `line` (for string detection)
     while (std.mem.indexOfPos(u8, scan, 0, name)) |mpos| {
         const after = mpos + name.len;
+        const abs_pos = base_off + mpos;
         const before_ok = mpos == 0 or !(std.ascii.isAlphanumeric(scan[mpos - 1]) or scan[mpos - 1] == '_');
         const after_ok = after >= scan.len or !(std.ascii.isAlphanumeric(scan[after]) or scan[after] == '_');
-        if (before_ok and after_ok) {
+        // Skip matches inside a string literal (e.g. an error message that
+        // happens to contain the variable name as a word).
+        if (before_ok and after_ok and !insideStringAt(line, abs_pos)) {
             // Skip the freeing call forms themselves.
             const rest = if (after < scan.len) scan[after..] else "";
             const is_free_call = std.mem.startsWith(u8, rest, ".deinit(") or
@@ -339,7 +519,24 @@ fn usedAfterLine(line: []const u8, name: []const u8, freed_line: usize, cur_line
                 (std.mem.indexOf(u8, scan, "free(").? < mpos);
             if (!is_free_call and !is_free_arg) return true;
         }
+        base_off += @max(after, mpos + 1);
         scan = scan[@max(after, mpos + 1)..];
+    }
+    return false;
+}
+
+/// True if byte offset `pos` in `line` lies inside a string literal.
+fn insideStringAt(line: []const u8, pos: usize) bool {
+    var in_str = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        if (i == pos) return in_str;
+        const c = line[i];
+        if (c == '\\' and in_str) {
+            i += 1;
+            continue;
+        }
+        if (c == '"') in_str = !in_str;
     }
     return false;
 }
