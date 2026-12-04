@@ -54,9 +54,29 @@ Added: `docs/zmc-implementation-plan.md` — tracks sync status, project state, 
 ## 5. Immediate Next Steps
 
 1. All primary phases complete — repo is fully operational
-2. Optionally: add unit tests to modules
-3. Optionally: integrate check-docs/analyzeDataFlow output into main.zig analyzer
-4. Optionally: expand dataflow analysis to detect use-after-move patterns
+2. ✅ Integrated `check-docs` and `analyzeDataFlow` output into `main.zig`
+3. ✅ Fixed critical bugs in `dataflow.zig` to ensure proper compilation and execution
+4. ✅ Verified build system works: `zig build`, `zig build test`, `zig build check-docs`, `zig build dataflow`
+5. ✅ **Full CLI in `main.zig`** (Zig 0.17): subcommands `annotations`, `check-docs`,
+   `dataflow`, `borrowck`, `all`, `help` using `std.process.Init.Minimal` args and
+   the new `std.Io` reader API (`Io.Threaded` + `File.readerStreaming`)
+6. ✅ **Fixed `annotations.zig` parser**: rewritten for 0.17 (`trimStart`,
+   `indexOfScalar`, `splitScalar`); correctly parses `@move Type`, `@move`,
+   `@consumes(self)`, `@borrows buf`; removed broken `deinit`/indexOf(-1) usage
+7. ✅ **Fixed `dataflow.zig` stack overflow**: `CFG`/`DataFlow` (~8.4 MB) are now
+   heap-allocated via an `allocator` parameter; def/use tracking reports per-var stats
+8. ✅ **Working borrow checker wiring** in `main.zig`: detects on `src/sample.zig`:
+   - use-after-move (`bad_buf.printLen()` at :26)
+   - double-consume (`moved_buf.deinit()` at :28)
+   - resource leak (unconsumed `leaked_buf` at :31)
+   No false positives on clean code. Also fixed `borrowck.zig` (`set()` pointer
+   capture, missing `;`) and `cfg.zig` (0.17 `for` with index syntax)
+9. Optionally: add unit tests to modules
+10. Optionally: expand dataflow analysis to detect use-after-move patterns
+11. Commit and push changes to main branch
+12. Create PR upstream to fr12k/zmc
+
+---
 
 ---
 

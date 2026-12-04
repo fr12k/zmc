@@ -33,98 +33,79 @@ pub const AnnotList = struct {
     }
 };
 
+/// Parse `/// @move`, `/// @consumes(...)`, `/// @borrows ...` and
+/// `/// @unsafe` doc-comment annotations from source content.
+///
+/// Supported forms:
+///   /// @move TypeName
+///   /// @move
+///   /// @consumes(self)
+///   /// @borrows buf
 pub fn parseAnnotations(content: []const u8) AnnotList {
     var result = AnnotList.init();
-    defer result.deinit(std.heap.page_allocator);
 
-    // Parse source into lines
     var lines: [1024][]const u8 = undefined;
     var line_count: usize = 0;
-    var start: usize = 0;
 
-    for (content, 0..) |c, idx| {
-        if (c == '\n') {
-            const end = idx;
-            if (end > start) {
-                if (line_count < 1024) {
-                    lines[line_count] = content[start..end];
-                }
-                line_count += 1;
-            }
-            start = idx + 1;
-        }
-    }
-    if (start < content.len) {
-        if (line_count < 1024) {
-            lines[line_count] = content[start..content.len];
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line| {
+        if (line_count < lines.len) {
+            lines[line_count] = line;
         }
         line_count += 1;
     }
 
     var line_idx: usize = 0;
-    while (line_idx < 1024) {
-        if (line_idx >= line_count) break;
-        const line = lines[line_idx];
-        if (std.mem.startsWith(line, "///")) {
-            const after = line[3..];
-            const at_pos = std.mem.indexOf(after, '@');
-            if (at_pos != -1) {
-                const rest = after[at_pos + 1..];
-                const paren_pos = std.mem.indexOf(rest, '(');
-                if (paren_pos != -1) {
-                    const after_open = rest[paren_pos + 1..];
-                    const close_pos = std.mem.indexOf(after_open, ')');
-                    if (close_pos != -1) {
-                        const params = after_open[0..close_pos];
-                        var first_token: []const u8 = params;
-                        const space_pos: usize = std.mem.indexOf(first_token, ' ');
-                        if (space_pos != -1) {
-                            first_token = first_token[0..space_pos];
-                        }
+    while (line_idx < @min(line_count, lines.len)) : (line_idx += 1) {
+        const line = std.mem.trimStart(u8, lines[line_idx], " \t\r");
+        if (!std.mem.startsWith(u8, line, "///")) continue;
 
-                        // Determine kind
-                        var kind: Kind = .move;
-                        if (std.mem.eql(u8, first_token, "consumes")) {
-                            kind = .consumes;
-                        }
-                        else if (std.mem.eql(u8, first_token, "borrows")) {
-                            kind = .borrows;
-                        }
-                        else if (std.mem.eql(u8, first_token, "unsafe")) {
-                            kind = .unsafe_;
-                        }
+        const at_pos = std.mem.indexOfScalar(u8, line[3..], '@') orelse continue;
+        const rest = line[3 + at_pos + 1 ..];
 
-                        // Extract path and extras
-                        var param_path: []const u8 = "";
-                        var extra: []const u8 = "";
-                        if (space_pos != -1) {
-                            param_path = params[space_pos + 1..];
-                            if (space_pos + 1 < params.len) {
-                                extra = params[space_pos + 2..];
-                            }
-                        } else {
-                            param_path = params[1..];
-                        }
+        // Keyword runs until whitespace or '('.
+        var kw_end: usize = 0;
+        while (kw_end < rest.len and !std.ascii.isWhitespace(rest[kw_end]) and rest[kw_end] != '(') : (kw_end += 1) {}
+        const keyword = rest[0..kw_end];
 
-                        try result.append(.{ .kind = kind, .path = param_path, .line = line_idx + 1, .extra = extra });
-                    }
-                }
+        var kind: Kind = undefined;
+        if (std.mem.eql(u8, keyword, "move")) {
+            kind = .move;
+        } else if (std.mem.eql(u8, keyword, "consumes")) {
+            kind = .consumes;
+        } else if (std.mem.eql(u8, keyword, "borrows")) {
+            kind = .borrows;
+        } else if (std.mem.eql(u8, keyword, "unsafe")) {
+            kind = .unsafe_;
+        } else continue;
+
+        // Parameter: parenthesized `(self)` or the remainder of the line.
+        var param = std.mem.trim(u8, rest[kw_end..], " \t\r");
+        if (param.len >= 2 and param[0] == '(') {
+            if (std.mem.indexOfScalar(u8, param, ')')) |close| {
+                param = std.mem.trim(u8, param[1..close], " \t\r");
             }
         }
-        line_idx += 1;
+
+        // Split parameter into path and extra (first whitespace run).
+        var path = param;
+        var extra: []const u8 = "";
+        if (std.mem.indexOfAny(u8, param, " \t")) |space| {
+            path = param[0..space];
+            extra = std.mem.trimStart(u8, param[space + 1 ..], " \t");
+        }
+
+        result.append(.{ .kind = kind, .path = path, .line = line_idx + 1, .extra = extra });
     }
 
     return result;
 }
 
-pub fn main() !void {
+pub fn main() void {
     const sample = "/// @move Test\n/// @consumes(self)\n/// @borrows buf\npub const Test = struct {};\n";
-    var ann = try parseAnnotations(sample);
-    defer ann.deinit(std.heap.page_allocator);
-    std.debug.print("Found {} items:\n", .{ann.items.len});
-    var i: usize = 0;
-    while (i < ann.len) : (i += 1) {
-        const a = ann.items[i];
-        std.debug.print("  kind={} path={} line={d} extra={}\n", .{ @typeName(@TypeOf(a.kind)), a.path, a.line, a.extra });
+    const ann = parseAnnotations(sample);
+    std.debug.print("Found {d} items:\n", .{ann.len});
+    for (ann.items[0..ann.len]) |a| {
+        std.debug.print("  kind={s} path={s} line={d} extra={s}\n", .{ @tagName(a.kind), a.path, a.line, a.extra });
     }
 }
