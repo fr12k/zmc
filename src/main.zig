@@ -452,8 +452,125 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
         }
     }
 
+    // --- Pre-pass: `&name` borrows (Fix 3a) --------------------------------
+    // A value whose address is taken (`&name`) anywhere in the file escapes
+    // by borrow: the caller/callee owns the release decision, so a missing
+    // in-scope destructor call is NOT a leak. Collected up front; applied
+    // right before the leak check below.
+    var borrowed: [256][]const u8 = undefined;
+    var borrowed_count: usize = 0;
+    {
+        var bit = std.mem.splitScalar(u8, content, '\n');
+        while (bit.next()) |raw| {
+            var code = raw;
+            if (std.mem.indexOf(u8, code, "//")) |cpos| code = code[0..cpos];
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, code, pos, '&')) |apos| {
+                pos = apos + 1;
+                if (insideString(code, apos)) continue;
+                // Skip `&&` (double-ampersand is not an address-of borrow).
+                if (apos + 1 < code.len and code[apos + 1] == '&') continue;
+                var i = apos + 1;
+                while (i < code.len and (std.ascii.isAlphanumeric(code[i]) or code[i] == '_')) : (i += 1) {}
+                const name = code[apos + 1 .. i];
+                if (name.len == 0) continue;
+                var known = false;
+                for (borrowed[0..borrowed_count]) |b| {
+                    if (std.mem.eql(u8, b, name)) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known and borrowed_count < borrowed.len) {
+                    borrowed[borrowed_count] = name;
+                    borrowed_count += 1;
+                }
+            }
+        }
+    }
+
+    // --- Pre-pass: types with no consuming method (Fix 3b) ------------------
+    // A `var name = TypeName{...}` whose TypeName has no
+    // deinit/destroy/close/free method anywhere in the file cannot leak:
+    // there is no consuming operation to forget.
+    var ctorless: [256][]const u8 = undefined;
+    var ctorless_count: usize = 0;
+    {
+        var cit = std.mem.splitScalar(u8, content, '\n');
+        while (cit.next()) |raw| {
+            var code = raw;
+            if (std.mem.indexOf(u8, code, "//")) |cpos| code = code[0..cpos];
+            const line = std.mem.trim(u8, code, " \t\r");
+            if (!std.mem.startsWith(u8, line, "var ")) continue;
+            if (!isNamedStructInit(line)) continue;
+            const rest = line[4..];
+            const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
+            const name = rest[0..name_end];
+            if (!isIdent(name)) continue;
+            // Extract the constructor type path (last component of `A.B.TypeName{`).
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            const rhs = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            var ti: usize = 0;
+            while (ti < rhs.len and (std.ascii.isAlphanumeric(rhs[ti]) or rhs[ti] == '_' or rhs[ti] == '.')) : (ti += 1) {}
+            const tpath = rhs[0..ti];
+            if (ti >= rhs.len or rhs[ti] != '{' or tpath.len == 0) continue;
+            var tname = tpath;
+            if (std.mem.lastIndexOfScalar(u8, tname, '.')) |d| tname = tname[d + 1 ..];
+            // If the file defines ANY consuming method with a conventional
+            // destructor name, the type is consumable somewhere — only flag
+            // when no destructor exists at all (cheap file-wide heuristic).
+            var has_destructor = false;
+            for (CONVENTIONAL_CONSUMERS) |m| {
+                var search: usize = 0;
+                while (std.mem.indexOfPos(u8, content, search, m)) |mpos| {
+                    // Match `fn <m>(` (method definition).
+                    var pb = mpos;
+                    while (pb > 0 and (content[pb - 1] == ' ' or content[pb - 1] == '\t')) : (pb -= 1) {}
+                    if (pb >= 2 and std.mem.eql(u8, content[pb - 2 .. pb], "fn")) {
+                        has_destructor = true;
+                        break;
+                    }
+                    search = mpos + m.len;
+                }
+                if (has_destructor) break;
+            }
+            if (!has_destructor and ctorless_count < ctorless.len) {
+                ctorless[ctorless_count] = name;
+                ctorless_count += 1;
+            }
+        }
+    }
+
     if (move_type != null or mode != .tagged) {
-        var it = std.mem.splitScalar(u8, content, '\n');
+        // Collect the raw lines up front so the main pass can look ahead
+        // (without consuming its own iterator) for diverging-statement
+        // detection. Also precompute, for each line, whether the NEXT
+        // non-empty line starts a diverging statement — a consume directly
+        // followed by `return`/`break`/`continue`/`unreachable` (or the
+        // block's closing `}`) only happens on the early-exit path.
+        var line_list: std.ArrayList([]const u8) = .empty;
+        defer line_list.deinit(allocator);
+        var lit = std.mem.splitScalar(u8, content, '\n');
+        while (lit.next()) |l| line_list.append(allocator, l) catch break;
+        const nlines = line_list.items.len;
+        const diverge_after = allocator.alloc(bool, nlines) catch {
+            std.debug.print("[borrowck] error: out of memory\n", .{});
+            return;
+        };
+        defer allocator.free(diverge_after);
+        {
+            var next_div = false;
+            var i = nlines;
+            while (i > 0) {
+                i -= 1;
+                diverge_after[i] = next_div;
+                var code = line_list.items[i];
+                if (std.mem.indexOf(u8, code, "//")) |cpos| code = code[0..cpos];
+                const tline = std.mem.trim(u8, code, " \t\r");
+                if (tline.len == 0) continue;
+                next_div = isDivergeLine(tline) or tline[0] == '}';
+            }
+        }
         var line_no: usize = 0;
         // Branch tracking: implement Rust-NLL-style path sensitivity.
         // Heap-allocate: the snapshot mirrors the full tracker (large struct).
@@ -472,7 +589,8 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
         var in_else = false;
         var block_depth: usize = 0;
 
-        while (it.next()) |raw_line| : (line_no += 1) {
+        for (line_list.items) |raw_line| {
+            defer line_no += 1;
             // Strip line comments before analysis. IMPORTANT: we only ever
             // take slices of the stable `content` buffer here (never a
             // scratch copy) so variable-name slices stored in the tracker
@@ -548,6 +666,31 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
             // imports, braces) — they don't move or consume anything.
             if (isDeclarationLine(line)) continue;
 
+            // Capture bindings `|name|` (switch prong, if-optional, while/
+            // for capture) introduce a FRESH binding each time — reset any
+            // prior tracker state for that name so sequential prongs/cases
+            // don't collide (e.g. four `.x => |v| v.deinit(a)` prongs).
+            if (!std.mem.startsWith(u8, line, "const ") and
+                !std.mem.startsWith(u8, line, "var "))
+            {
+                var cp: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, line, cp, '|')) |ppos| {
+                    cp = ppos + 1;
+                    if (insideString(line, ppos)) continue;
+                    // Skip `||` (empty capture) and `|=` / `||=` operators.
+                    if (ppos + 1 < line.len and (line[ppos + 1] == '|' or line[ppos + 1] == '=')) continue;
+                    if (ppos > 0 and (line[ppos - 1] == '|' or line[ppos - 1] == '=')) continue;
+                    var ci = ppos + 1;
+                    while (ci < line.len and (std.ascii.isAlphanumeric(line[ci]) or line[ci] == '_')) : (ci += 1) {}
+                    if (ci < line.len and line[ci] == '|') {
+                        const cname = line[ppos + 1 .. ci];
+                        if (isIdent(cname) and !std.mem.eql(u8, cname, "_")) {
+                            tracker.reset(cname, line_no + 1);
+                        }
+                    }
+                }
+            }
+
             // `defer x.deinit();` lines are handled by the deferred-release
             // pass; skip them here so they aren't double-counted.
             if (std.mem.startsWith(u8, line, "defer ")) continue;
@@ -569,6 +712,10 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                 const name_end = std.mem.indexOfAny(u8, rest, " :=") orelse rest.len;
                 const name = rest[0..name_end];
                 if (!isIdent(name)) continue;
+                // Redeclaration shadows any previous binding of the same
+                // name (e.g. a loop-local `var` in a second loop): reset
+                // prior tracker state so it isn't flagged double-consume.
+                tracker.reset(name, line_no + 1);
                 if (mode == .pessimistic) {
                     // Pessimistic: `var` values are owned when they are
                     // resource-like. A NAMED constructor (`TypeName{...}`)
@@ -613,6 +760,10 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                     // value — `x + 1`, `foo(x)`, `.{...}`, `@intCast(x)`,
                     // `&x`, `x.*` — is NOT a move (the false-positive escape
                     // for `const y = x + 1` / `const y = make(x)`).
+                    // Redeclaration shadows a previous binding of the same
+                    // name (loop-local `const connection = ...` in sequential
+                    // loops): reset prior state before recording the move.
+                    if (isIdent(name)) tracker.reset(name, line_no + 1);
                     if (isTrackedAliasingMove(rhs, tracker)) {
                         const state = tracker.get(rhs).?;
                         if (state.consumed) {
@@ -655,6 +806,16 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
                                     tracker.add(receiver, line_no + 1, true);
                                 }
                                 tracker.set(receiver, true, consumer);
+                                // A consume immediately followed by a
+                                // diverging statement (`return`, `break`,
+                                // `continue`, `unreachable`) happens only on
+                                // the error/early-exit path — mark it
+                                // conditional so the fallthrough path stays
+                                // usable (catch-handler / switch-prong
+                                // cleanup before `return`).
+                                if (tracker.getPtr(receiver)) |p| {
+                                    if (diverge_after[line_no]) p.conditional = true;
+                                }
                                 // Record the consume for branch merging.
                                 if (in_if) {
                                     if (in_else) {
@@ -761,6 +922,18 @@ fn runBorrowCheckFile(content: []const u8, path: []const u8, mode: BorrowckMode)
         tracker.set(name, true, "defer");
     }
 
+    // Values borrowed via `&name` escape the scope by borrow: the release
+    // decision belongs to the callee, so they cannot leak here.
+    for (borrowed[0..borrowed_count]) |name| {
+        tracker.set(name, true, "borrowed");
+    }
+
+    // Values of types with no consuming method anywhere in the file cannot
+    // leak (there is nothing to forget to call).
+    for (ctorless[0..ctorless_count]) |name| {
+        if (tracker.getPtr(name)) |p| p.no_consumer = true;
+    }
+
     borrowck.checkResourceLeaks(tracker);
 }
 
@@ -858,6 +1031,21 @@ fn mergeBranch(
             }
         }
     }
+}
+
+/// True if the trimmed line begins a diverging control-flow statement
+/// (`return`, `break`, `continue`, `unreachable`) — i.e. the code path
+/// containing it never falls through.
+fn isDivergeLine(line: []const u8) bool {
+    const kws = [_][]const u8{ "return", "break", "continue", "unreachable" };
+    for (kws) |kw| {
+        if (std.mem.startsWith(u8, line, kw) and
+            (line.len == kw.len or !std.ascii.isAlphanumeric(line[kw.len]) and line[kw.len] != '_'))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// True if `name` is a plain identifier (letters/digits/underscore, not

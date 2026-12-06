@@ -11,6 +11,10 @@ pub const VarState = struct {
     /// (e.g. inside an `if` branch without a matching `else`). Mirrors the
     /// "maybe-uninitialized" dataflow result in Rust's NLL borrow checker.
     conditional: bool = false,
+    /// True when the value's type has no consuming method (no
+    /// deinit/destroy/close/free in the same file), so the "leak" check
+    /// cannot apply — the value is plain data, not an owned resource.
+    no_consumer: bool = false,
 };
 
 /// Tracks variable states across lines (basic blocks)
@@ -71,6 +75,23 @@ pub const StateTracker = struct {
         }
     }
 
+    /// Redeclaration / capture binding (`const x = ...`, `var x = ...`,
+    /// `|x|`) shadows any previous binding of the same name: reset it to a
+    /// fresh, unconsumed state. Fixes switch-prong `|v|` collisions and
+    /// loop-local `const` redeclarations flagged as double-consume.
+    pub fn reset(self: *StateTracker, name: []const u8, line: usize) void {
+        for (self.states[0..self.len]) |*s| {
+            if (std.mem.eql(u8, s.name, name)) {
+                s.consumed = false;
+                s.moved_to = "";
+                s.line = line;
+                s.conditional = false;
+                s.no_consumer = false;
+                break;
+            }
+        }
+    }
+
     /// Reassign a variable: clears consumed state and any move target,
     /// giving it a fresh definition at `line`.
     pub fn reassign(self: *StateTracker, name: []const u8, line: usize) void {
@@ -93,7 +114,7 @@ pub const StateTracker = struct {
 ///    (mirrors Rust's maybe-uninitialized reaching the end of a CFG merge)
 pub fn checkResourceLeaks(tracker: *StateTracker) void {
     for (tracker.states[0..tracker.len]) |s| {
-        if (s.is_move and !s.consumed) {
+        if (s.is_move and !s.consumed and !s.no_consumer) {
             std.debug.print("[borrowck] error: unconsumed @move value '{s}' leaks at end of scope (line {d})\n", .{ s.name, s.line });
         } else if (s.is_move and s.consumed and s.conditional) {
             std.debug.print("[borrowck] warning: '{s}' is released only on some control-flow paths (may leak on others)\n", .{s.name});
